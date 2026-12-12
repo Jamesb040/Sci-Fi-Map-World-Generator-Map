@@ -1,4 +1,5 @@
 import {
+  TransitTech,
   GenerationParams,
   HazardTypeCode,
   PresetId,
@@ -163,6 +164,11 @@ export const SETTLEMENT_TIER_META: Record<
     highValueCoastal: boolean;
   }
 > = {
+  'Regional Town': {rank:5, minZoomLabel:1.1, popRange:[18000,220000], color:'#b5ddd9',short:'TWN',highValueCoastal:false},
+  'Industrial Depot': {rank:6, minZoomLabel:1.4, popRange:[4000,68000], color:'#efba83',short:'DEP',highValueCoastal:false},
+  'Sensor Array': {rank:7, minZoomLabel:1.8, popRange:[120,4200], color:'#beace9',short:'SNS',highValueCoastal:false},
+  'Local Port': {rank:5, minZoomLabel:1.2, popRange:[3000,90000], color:'#70cbe9',short:'PRT',highValueCoastal:false},
+  'Outpost': {rank:7, minZoomLabel:1.8, popRange:[300,9200], color:'#afbfcb',short:'OUT',highValueCoastal:false},
   'Orbital Elevator': {
     rank: 1,
     minZoomLabel: 0.4,
@@ -365,4 +371,27 @@ export function createDefaultParams(preset: PresetId = 'future_earth', seed = 'M
     cellCount: 14000,
     ...meta.defaults,
   };
+}
+
+export const TRANSIT_CATALOG: Omit<TransitTech, 'enabled'>[] = [
+  { id: 'maglev', legendLabel: 'Maglev', prefix: 'ML', name: 'Continental Maglev Spine', physicsMode: 'surface_path', color: '#f2e7ce', lineStyle: 'solid' },
+  { id: 'hyperloop', legendLabel: 'Hyperloop', prefix: 'HL', name: 'Vacuum Hyperloop', physicsMode: 'surface_path', color: '#ff927a', lineStyle: 'dashed' },
+  { id: 'maritime', legendLabel: 'Liquid Freight', prefix: 'SL', name: 'Autonomous Sea / Liquid Freight', physicsMode: 'liquid_path', color: '#89dafa', lineStyle: 'dashed' },
+  { id: 'subsea', legendLabel: 'Sub-Sea Tunnel', prefix: 'SS', name: 'Sub-Sea / Abyssal Tunnel', physicsMode: 'liquid_path', color: '#4fe4d1', lineStyle: 'dotted' },
+  { id: 'aero_skyway', legendLabel: 'Aerocar Skyway', prefix: 'AS', name: 'Regional Aerocar / VTOL Skyway', physicsMode: 'aero_corridor', color: '#9df5ad', lineStyle: 'dotted', regional: true },
+  { id: 'antigrav_lane', legendLabel: 'Antigrav Lane', prefix: 'AG', name: 'Antigrav Heavy Freight Corridor', physicsMode: 'aero_corridor', color: '#ffab76', lineStyle: 'dashed' },
+  { id: 'suborbital', legendLabel: 'Sub-Orbital', prefix: 'SO', name: 'Sub-Orbital Ballistic Shuttle', physicsMode: 'orbital_arc', color: '#ffce6a', lineStyle: 'dashed' },
+  { id: 'pulsar_lane', legendLabel: 'Pulsar Lane', prefix: 'PL', name: 'Pulsar / Fusion Drive Atmospheric-Orbital Ship Lane', physicsMode: 'orbital_arc', color: '#bb9aff', lineStyle: 'arc' },
+  { id: 'warp_portal', legendLabel: 'Warp Portal', prefix: 'WP', name: 'Quantum / Warp Portal Network', physicsMode: 'instant_link', color: '#ff83db', lineStyle: 'dashed' },
+];
+
+const ACTIVE_TECHS: Record<PresetId, string[]> = {
+  future_earth: ['maglev', 'maritime', 'aero_skyway', 'suborbital'],
+  ecumenopolis: ['antigrav_lane', 'aero_skyway', 'pulsar_lane', 'warp_portal'],
+  alien_biosphere: ['antigrav_lane', 'maritime', 'pulsar_lane'],
+  exoplanet: ['maglev', 'antigrav_lane', 'suborbital'],
+};
+
+export function createTransitRegistry(preset: PresetId): TransitTech[] {
+  return TRANSIT_CATALOG.map(t => ({ ...t, enabled: ACTIVE_TECHS[preset].includes(t.id) }));
 }
