@@ -1,0 +1,88 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: #060a0f;
+  font-family: var(--font-sans);
+}
+
+/* Crisp matte tactical panel surface */
+.tactical-panel {
+  background: rgba(10, 15, 22, 0.88);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+}
+
+/* Custom slim scrollbars */
+.tactical-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+.tactical-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.tactical-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.22);
+  border-radius: 999px;
+}
+.tactical-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.38);
+}
+
+/* Tactical range slider */
+input[type="range"].tactical-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.22);
+  outline: none;
+}
+input[type="range"].tactical-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: #56b4c9;
+  border: 2px solid #0a0f16;
+  cursor: pointer;
+  transition: transform 0.12s ease, background-color 0.12s ease;
+}
+input[type="range"].tactical-range::-webkit-slider-thumb:hover {
+  transform: scale(1.15);
+  background: #7cd1e0;
+}
+input[type="range"].tactical-range::-moz-range-thumb {
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: #56b4c9;
+  border: 2px solid #0a0f16;
+  cursor: pointer;
+}
+
+input[type="range"].tactical-range-amber::-webkit-slider-thumb {
+  background: #e5a95c;
+}
+input[type="range"].tactical-range-amber::-webkit-slider-thumb:hover {
+  background: #f2c166;
+}
