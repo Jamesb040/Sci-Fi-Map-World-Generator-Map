@@ -1,9 +1,9 @@
-// Canonical Data-First Schema for MERIDIAN Planetary Engine (v1.0.0)
+// Canonical Data-First Schema for MERIDIAN Planetary Engine (v1.4.0)
 
-export const SCHEMA_VERSION = '1.0.0' as const;
+export const SCHEMA_VERSION = '1.4.0' as const;
 
-/** Downstream City Generator contract version (Stage 2 coastal-accuracy revision). */
-export const CITY_CONTEXT_SCHEMA_VERSION = '1.1.0' as const;
+/** Downstream City Generator contract version. */
+export const CITY_CONTEXT_SCHEMA_VERSION = '1.4.0' as const;
 
 export type PresetId = 'future_earth' | 'exoplanet' | 'ecumenopolis' | 'alien_biosphere';
 
@@ -67,7 +67,8 @@ export type FactionStance =
 
 export type DiplomaticRelation = 'Allied' | 'Trade' | 'Neutral' | 'Rival' | 'Cold War';
 
-export type SettlementTier =
+export const DETAIL_TIERS = ['Regional Town','Industrial Depot','Sensor Array','Local Port','Outpost'] as const;
+export type SettlementTier = typeof DETAIL_TIERS[number]
   | 'Orbital Elevator'
   | 'Megacity'
   | 'Arcology'
@@ -77,7 +78,20 @@ export type SettlementTier =
   | 'Research Station'
   | 'Terraforming Hub';
 
-export type TransitType = 'maglev' | 'maritime' | 'subsea' | 'suborbital';
+export const PHYSICS_MODES = ['surface_path', 'liquid_path', 'aero_corridor', 'orbital_arc', 'instant_link'] as const;
+export type PhysicsMode = typeof PHYSICS_MODES[number];
+export const LINE_STYLES = ['solid', 'dashed', 'dotted', 'arc'] as const;
+export interface TransitTech {
+  id: string;
+  name: string;
+  prefix: string;
+  physicsMode: PhysicsMode;
+  color: string;
+  lineStyle: typeof LINE_STYLES[number];
+  enabled: boolean;
+  regional?: boolean;
+  legendLabel?: string;
+}
 
 export type LandmassKind = 'continent' | 'island' | 'ocean' | 'sea' | 'lake';
 
@@ -123,9 +137,33 @@ export interface WorldStats {
   riverCount: number;
   avgTempC: number;
   habitableLandFraction: number;
+  regionAreaKm2?: number;
+}
+
+export interface RegionBounds {
+  minX: number; minY: number; maxX: number; maxY: number;
+  minLat: number; maxLat: number; minLon: number; maxLon: number;
+  parentWorldSeed: string; parentWorldName: string; parentLandmassName: string | null;
+  parentSettlementCount: number;
+}
+
+/** Local constraints needed to replay a regional edit without the parent document. */
+export interface RegionalConstraints {
+  protectedCells: number[];
+  /** Cell count of the standalone regional document, for stats replay. */
+  cellCount?: number;
+  /** True planetary surface area of this crop in km², weighted by latitude. */
+  areaKm2?: number;
+  lakes: number[];
+  oceans: number[];
+  channels: {name:string; cells:number[]; inflow:number; leavesRegion:boolean}[];
+  climate: {temperature:number; moisture:number; elevation:number; water:boolean}[];
+  seaLevel: number;
 }
 
 export interface WorldMeta {
+  scope: 'planet' | 'region';
+  regionBounds: RegionBounds | null;
   name: string;
   seed: string;
   preset: PresetId;
@@ -145,6 +183,8 @@ export interface WorldMeta {
 }
 
 export interface LandmassRecord {
+  isManual: boolean;
+  lore: string;
   id: number;
   name: string;
   kind: LandmassKind;
@@ -156,6 +196,8 @@ export interface LandmassRecord {
 }
 
 export interface WorldMesh {
+  projectionWidth: number; // units per full 360 degrees, not the viewport width
+  regional?: RegionalConstraints;
   cellCount: number;
   width: number;
   height: number;
@@ -174,6 +216,7 @@ export interface WorldMesh {
 }
 
 export interface RiverRecord {
+  name: string;
   id: number;
   cellPath: number[];
   maxFlux: number;
@@ -192,6 +235,7 @@ export interface WorldGeophysics {
   isFlooded: Uint8Array; // 1 submerged by sea-level rise
   isSeawallProtected: Uint8Array; // 1 protected behind mega-seawall
   coastDistance: Int16Array; // graph hops (+ inland, - offshore)
+  drainageElevation: Float64Array; // depression-filled hydraulic surface (meters)
   downhill: Int32Array; // neighbor cell ID or -1
   riverFlux: Float32Array;
   rivers: RiverRecord[];
@@ -227,6 +271,8 @@ export interface WorldResources {
 }
 
 export interface FactionRecord {
+  isManual: boolean;
+  lore: string;
   id: number;
   name: string;
   shortCode: string;
@@ -253,6 +299,9 @@ export interface WorldFactions {
 }
 
 export interface SettlementRecord {
+  isRegionalDetail: boolean;
+  isManual: boolean;
+  lore: string;
   id: number;
   name: string;
   cellId: number;
@@ -268,6 +317,7 @@ export interface SettlementRecord {
   seawallProtected: boolean;
   isFlooded: boolean;
   megaregionId: number | null;
+  customTags: string[];
   connectedRouteIds: number[];
 }
 
@@ -290,9 +340,11 @@ export interface WorldSettlements {
 }
 
 export interface TransitRoute {
+  isManual: boolean;
+  disrupted?: boolean;
   id: number;
   name: string;
-  type: TransitType;
+  techId: string;
   fromSettlementId: number;
   toSettlementId: number;
   cellPath: number[];
@@ -313,7 +365,16 @@ export interface SeawallSegment {
   lengthKm: number;
 }
 
+export interface BoundaryExit {
+  parentRouteId: number; techId: string; fromSettlementId: number;
+  destinationSettlementId: number; destinationName: string; destinationTier: SettlementTier;
+  distanceKm: number; x: number; y: number; cellPath: number[]; isManual: boolean;
+}
+
 export interface WorldNetworks {
+  boundaryExits: BoundaryExit[];
+  transitTechs: TransitTech[];
+  parkedRoutes?: Record<string, TransitRoute[]>;
   routes: TransitRoute[];
   seawalls: SeawallSegment[];
 }
@@ -375,6 +436,9 @@ export interface CoastalBearing {
 }
 
 export interface CityContextExport {
+  scope: WorldMeta['scope'];
+  parentWorldSeed: string | null;
+  boundaryExits: BoundaryExit[];
   schemaVersion: typeof CITY_CONTEXT_SCHEMA_VERSION;
   exportedAt: string;
   world: {
@@ -389,6 +453,11 @@ export interface CityContextExport {
     tidalLock: boolean;
   };
   settlement: {
+    isRegionalDetail: boolean;
+    lore: string;
+    isManual: boolean;
+    customTags: string[];
+    isFlooded: boolean;
     id: number;
     name: string;
     tier: SettlementTier;
@@ -408,6 +477,9 @@ export interface CityContextExport {
     } | null;
   };
   faction: {
+    lore: string;
+    doctrine: string;
+    isManual: boolean;
     id: number;
     name: string;
     shortCode: string;
@@ -424,6 +496,7 @@ export interface CityContextExport {
     worldX: number;
     worldY: number;
     cellAreaKm2: number;
+    landmassLore: string;
     landmassName: string;
     landmassKind: LandmassKind;
   };
@@ -488,10 +561,14 @@ export interface CityContextExport {
       toCellId: number;
     } | null;
     transitConnections: Array<{
+      isManual: boolean;
       routeId: number;
       routeName: string;
-      type: TransitType;
-      bearingDeg: number;
+      techId: string;
+      techName: string;
+      physicsMode: PhysicsMode;
+      color: string;
+      bearingDeg: number | null;
       distanceKm: number;
       destinationSettlementId: number;
       destinationName: string;
@@ -518,6 +595,7 @@ export interface LayerVisibility {
   rivers: boolean;
   borders: boolean;
   transit: boolean;
+  portalTethers: boolean;
   seawalls: boolean;
   resourceNodes: boolean;
   sprawl: boolean;
@@ -525,4 +603,12 @@ export interface LayerVisibility {
   settlementLights: boolean;
   labels: boolean;
   graticule: boolean;
+  orbital: boolean;
+  frontlines: boolean;
+}
+
+/** Region ids deliberately have gaps: an array position is not a foreign key. */
+export function cityById(settlements: WorldSettlements, id: number) {
+  const direct = settlements.list[id];
+  return direct?.id === id ? direct : settlements.list.find(s => s.id === id);
 }

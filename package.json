@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "node --test stage3.test.mjs stage4.test.mjs stage5.test.mjs",
     "build": "vite build",
     "preview": "vite preview"
   },

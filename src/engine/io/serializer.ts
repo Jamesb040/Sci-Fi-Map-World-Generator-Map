@@ -1,67 +1,60 @@
 import { HeightmapInput, SCHEMA_VERSION, WorldState } from '../types';
 
-function roundFloatArray(arr: Float32Array, decimals = 2): number[] {
-  const factor = Math.pow(10, decimals);
-  const out = new Array<number>(arr.length);
-  for (let i = 0; i < arr.length; i++) {
-    out[i] = Math.round(arr[i] * factor) / factor;
-  }
-  return out;
-}
-
 export function serializeWorldState(world: WorldState): string {
   const payload = {
     schemaVersion: SCHEMA_VERSION,
     meta: world.meta,
     mesh: {
       cellCount: world.mesh.cellCount,
+      projectionWidth: world.mesh.projectionWidth, regional: world.mesh.regional,
       width: world.mesh.width,
       height: world.mesh.height,
-      centroids: roundFloatArray(world.mesh.centroids, 2),
-      lat: roundFloatArray(world.mesh.lat, 3),
-      lon: roundFloatArray(world.mesh.lon, 3),
-      vertices: roundFloatArray(world.mesh.vertices, 2),
+      centroids: Array.from(world.mesh.centroids),
+      lat: Array.from(world.mesh.lat),
+      lon: Array.from(world.mesh.lon),
+      vertices: Array.from(world.mesh.vertices),
       cellVertices: world.mesh.cellVertices,
       neighbors: world.mesh.neighbors,
-      edgeLengthsKm: world.mesh.edgeLengthsKm.map((r) => r.map((v) => Math.round(v * 10) / 10)),
-      cellAreaKm2: roundFloatArray(world.mesh.cellAreaKm2, 1),
+      edgeLengthsKm: world.mesh.edgeLengthsKm,
+      cellAreaKm2: Array.from(world.mesh.cellAreaKm2),
       isBorder: Array.from(world.mesh.isBorder),
       isCoastal: Array.from(world.mesh.isCoastal),
       landmassId: Array.from(world.mesh.landmassId),
       landmasses: world.mesh.landmasses,
     },
     geophysics: {
-      baseElevation: roundFloatArray(world.geophysics.baseElevation, 1),
-      elevation: roundFloatArray(world.geophysics.elevation, 1),
+      baseElevation: Array.from(world.geophysics.baseElevation),
+      elevation: Array.from(world.geophysics.elevation),
       tectonicPlate: Array.from(world.geophysics.tectonicPlate),
-      tectonicStress: roundFloatArray(world.geophysics.tectonicStress, 3),
-      craterMask: roundFloatArray(world.geophysics.craterMask, 3),
-      slope: roundFloatArray(world.geophysics.slope, 3),
+      tectonicStress: Array.from(world.geophysics.tectonicStress),
+      craterMask: Array.from(world.geophysics.craterMask),
+      slope: Array.from(world.geophysics.slope),
       isWater: Array.from(world.geophysics.isWater),
       isFlooded: Array.from(world.geophysics.isFlooded),
       isSeawallProtected: Array.from(world.geophysics.isSeawallProtected),
       coastDistance: Array.from(world.geophysics.coastDistance),
+      drainageElevation: Array.from(world.geophysics.drainageElevation),
       downhill: Array.from(world.geophysics.downhill),
-      riverFlux: roundFloatArray(world.geophysics.riverFlux, 1),
+      riverFlux: Array.from(world.geophysics.riverFlux),
       rivers: world.geophysics.rivers,
     },
     environment: {
-      temperatureC: roundFloatArray(world.environment.temperatureC, 1),
-      moisture: roundFloatArray(world.environment.moisture, 3),
-      breathability: roundFloatArray(world.environment.breathability, 3),
+      temperatureC: Array.from(world.environment.temperatureC),
+      moisture: Array.from(world.environment.moisture),
+      breathability: Array.from(world.environment.breathability),
       atmosphereStatus: Array.from(world.environment.atmosphereStatus),
       biomeId: Array.from(world.environment.biomeId),
       hazardType: Array.from(world.environment.hazardType),
-      hazardIntensity: roundFloatArray(world.environment.hazardIntensity, 3),
-      habitability: roundFloatArray(world.environment.habitability, 3),
+      hazardIntensity: Array.from(world.environment.hazardIntensity),
+      habitability: Array.from(world.environment.habitability),
     },
     resources: {
-      waterIce: roundFloatArray(world.resources.waterIce, 3),
-      rareEarths: roundFloatArray(world.resources.rareEarths, 3),
-      geothermal: roundFloatArray(world.resources.geothermal, 3),
-      solarYield: roundFloatArray(world.resources.solarYield, 3),
-      helium3: roundFloatArray(world.resources.helium3, 3),
-      orbitalLaunchScore: roundFloatArray(world.resources.orbitalLaunchScore, 3),
+      waterIce: Array.from(world.resources.waterIce),
+      rareEarths: Array.from(world.resources.rareEarths),
+      geothermal: Array.from(world.resources.geothermal),
+      solarYield: Array.from(world.resources.solarYield),
+      helium3: Array.from(world.resources.helium3),
+      orbitalLaunchScore: Array.from(world.resources.orbitalLaunchScore),
       deposits: world.resources.deposits,
     },
     factions: {
@@ -70,7 +63,7 @@ export function serializeWorldState(world: WorldState): string {
     },
     settlements: {
       cellSettlement: Array.from(world.settlements.cellSettlement),
-      cellUrbanDensity: roundFloatArray(world.settlements.cellUrbanDensity, 3),
+      cellUrbanDensity: Array.from(world.settlements.cellUrbanDensity),
       list: world.settlements.list,
       megaregions: world.settlements.megaregions,
     },
@@ -85,7 +78,19 @@ export function deserializeWorldState(jsonText: string): WorldState {
   if (!raw || typeof raw !== 'object' || !raw.meta || !raw.mesh || !raw.geophysics) {
     throw new Error('Invalid world_state.json: missing required top-level sections.');
   }
-  if (raw.schemaVersion !== SCHEMA_VERSION) {
+  if (raw.schemaVersion === '1.2.0' || raw.schemaVersion === '1.3.0') {
+    raw.meta.scope = 'planet'; raw.meta.regionBounds = null;
+    raw.mesh.projectionWidth = raw.mesh.width;
+    raw.networks.boundaryExits = [];
+    for (const city of raw.settlements.list) city.isRegionalDetail = false;
+    raw.networks.parkedRoutes ??= {};
+    for (const item of [...raw.mesh.landmasses, ...raw.settlements.list, ...raw.factions.list]) {
+      item.lore ??= '';
+      item.isManual ??= false;
+    }
+    for (const city of raw.settlements.list) city.customTags ??= [];
+    for (const route of raw.networks.routes) route.isManual ??= false;
+  } else if (raw.schemaVersion !== SCHEMA_VERSION) {
     throw new Error(`Unsupported schemaVersion "${raw.schemaVersion}". Expected "${SCHEMA_VERSION}".`);
   }
 
@@ -94,6 +99,7 @@ export function deserializeWorldState(jsonText: string): WorldState {
     meta: raw.meta,
     mesh: {
       cellCount: raw.mesh.cellCount,
+      projectionWidth: raw.mesh.projectionWidth, regional: raw.mesh.regional,
       width: raw.mesh.width,
       height: raw.mesh.height,
       centroids: new Float32Array(raw.mesh.centroids),
@@ -120,6 +126,7 @@ export function deserializeWorldState(jsonText: string): WorldState {
       isFlooded: new Uint8Array(raw.geophysics.isFlooded),
       isSeawallProtected: new Uint8Array(raw.geophysics.isSeawallProtected),
       coastDistance: new Int16Array(raw.geophysics.coastDistance),
+      drainageElevation: new Float64Array(raw.geophysics.drainageElevation),
       downhill: new Int32Array(raw.geophysics.downhill),
       riverFlux: new Float32Array(raw.geophysics.riverFlux),
       rivers: raw.geophysics.rivers,

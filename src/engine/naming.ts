@@ -116,6 +116,15 @@ function makeRoot(rng: SeededRNG, preset: PresetId): string {
   return rng.pick(ALIEN_SYLLABLES_A) + rng.pick(ALIEN_SYLLABLES_B);
 }
 
+export function generateRiverName(rng: SeededRNG, preset: PresetId, used: Set<string>): string {
+  const root = makeRoot(rng, preset);
+  const base = preset === 'ecumenopolis' ? `${root} Canal` : `${root} River`;
+  let name = base;
+  for (let suffix = 2; used.has(name); suffix++) name = `${base} ${suffix}`;
+  used.add(name);
+  return name;
+}
+
 export function generateWorldName(rng: SeededRNG, preset: PresetId): string {
   if (preset === 'future_earth') {
     const names = ['Terra Nova', 'Sol III — Meridian', 'Earth (Post-Holocene)', 'Gaia Tertius', 'New Tellus'];

@@ -35,8 +35,8 @@ export function computeResources(
   const subLonRad = (substellarLon * Math.PI) / 180;
 
   for (let i = 0; i < N; i++) {
-    const u = mesh.centroids[i * 2] / mesh.width;
-    const v = mesh.centroids[i * 2 + 1] / mesh.height;
+    const u = mesh.regional ? (mesh.lon[i]+180)/360 : mesh.centroids[i * 2] / mesh.width;
+    const v = mesh.regional ? (90-mesh.lat[i])/180 : mesh.centroids[i * 2 + 1] / mesh.height;
     const lat = mesh.lat[i];
     const lon = mesh.lon[i];
     const absLat = Math.abs(lat);

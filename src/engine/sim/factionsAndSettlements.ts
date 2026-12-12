@@ -27,7 +27,9 @@ import {
 } from '../types';
 import { findSharedEdge } from './mesh';
 
-const ECONOMIES: Record<SettlementTier, string[]> = {
+export const ECONOMIES: Record<SettlementTier, string[]> = {
+  'Regional Town': ['Local trade'], 'Industrial Depot': ['Mineral processing'], 'Sensor Array': ['Telemetry'],
+  'Local Port': ['Coastal freight'], 'Outpost': ['Field services'],
   'Orbital Elevator': ['Orbital Logistics', 'Heavy Lift & Tether Ops', 'Exo-Trade Clearing'],
   Megacity: ['Finance & Governance', 'Advanced Manufacturing', 'Civic Services & Biotech', 'Maritime & Rail Trade'],
   Arcology: ['Closed-Loop Bioengineering', 'High-Density Compute', 'Precision Fabrication', 'Climate Refuge Services'],
@@ -119,7 +121,7 @@ export function buildSettlementTags(
   if (res.rareEarths[c] > 0.65 || res.helium3[c] > 0.55) tags.push('resource_rich');
   if (res.geothermal[c] > 0.62) tags.push('geothermal_node');
   if (res.orbitalLaunchScore[c] > 0.82) tags.push('prime_launch_site');
-  return tags;
+  return [...new Set([...tags, ...s.customTags])];
 }
 
 export function generateSettlementsAndFactions(
@@ -161,6 +163,7 @@ export function generateSettlementsAndFactions(
     const techLevel = clamp(Math.round(techBase + (meta.rank <= 3 ? 1 : 0) + rng.range(-1.4, 1.8)), 3, 10);
 
     const rec: SettlementRecord = {
+      lore: '', isManual: false, customTags: [], isRegionalDetail:false,
       id: list.length,
       name: generateSettlementName(rng, params.preset, tier, usedNames),
       cellId,
@@ -430,6 +433,7 @@ export function generateSettlementsAndFactions(
     const color = archetype === 'Unclaimed Wasteland' ? '#7a7265' : FACTION_PALETTE[f % FACTION_PALETTE.length];
     factionsList.push({
       id: f,
+      lore: '', isManual: false,
       name: ident.name,
       shortCode: ident.shortCode,
       color,
@@ -613,6 +617,147 @@ export function generateSettlementsAndFactions(
     }
   }
 
+  const { cellUrbanDensity, megaregions } = computeUrban(mesh, geo, params, planetRadiusKm, list);
+
+  // Finalize initial tags
+  for (const s of list) {
+    s.tags = buildSettlementTags(s, mesh, geo, env, res);
+  }
+
+  return {
+    settlements: {
+      cellSettlement,
+      cellUrbanDensity,
+      list,
+      megaregions,
+    },
+    factions: {
+      cellFaction,
+      list: factionsList,
+    },
+  };
+}
+
+/**
+ * Determine which cells should be protected behind Mega-Seawalls for a given sea-level offset,
+ * keeping high-value coastal settlements dry as engineered polders.
+ */
+export function computeProtectedCellMask(
+  mesh: WorldMesh,
+  geo: WorldGeophysics,
+  settlements: WorldSettlements,
+  seaLevelOffsetM: number
+): { mask: Uint8Array; ownerSettlement: Int32Array } {
+  const N = mesh.cellCount;
+  const mask = new Uint8Array(N);
+  const ownerSettlement = new Int32Array(N).fill(-1);
+
+  if (seaLevelOffsetM <= 0.5) {
+    return { mask, ownerSettlement };
+  }
+
+  for (const c of mesh.regional?.protectedCells ?? []) {
+    if (geo.baseElevation[c] >= 0 && geo.baseElevation[c]-seaLevelOffsetM < 3) mask[c]=1;
+  }
+  // Storm-surge defense band. Only genuinely threatened shorelines qualify —
+  // a dry +10m hill behind the coast is never marked seawall-protected.
+  const DEFENSE_BAND_M = 3;
+
+  // Use datum elevations, never the previous stroke's water mask. The
+  // eligibility of a polder must be identical on forward and inverse replay.
+  const nearShore = (c: number) => {
+    let frontier = [c];
+    for (let step = 0; step < 3; step++) {
+      frontier = frontier.flatMap(i => mesh.neighbors[i]);
+      if (frontier.some(i => geo.baseElevation[i] < 0)) return true;
+    }
+    return false;
+  };
+
+  for (const s of settlements.list) {
+    const meta = SETTLEMENT_TIER_META[s.tier];
+    if (!meta.highValueCoastal) continue;
+    const c = s.cellId;
+    const baseE = geo.baseElevation[c];
+    if (baseE < 0) continue; // was already marine (seastead / invalid tier)
+    const newE = baseE - seaLevelOffsetM;
+    if (newE < DEFENSE_BAND_M && (mask[c] || nearShore(c))) {
+      mask[c] = 1;
+      ownerSettlement[c] = s.id;
+      // Protect the immediate low-lying urban ring for major coastal hubs only.
+      if (s.tier === 'Megacity' || s.tier === 'Orbital Elevator' || s.tier === 'Arcology') {
+        for (const nb of mesh.neighbors[c]) {
+          if (geo.baseElevation[nb] >= 0 && geo.baseElevation[nb] - seaLevelOffsetM < DEFENSE_BAND_M) {
+            mask[nb] = 1;
+            if (ownerSettlement[nb] === -1) ownerSettlement[nb] = s.id;
+          }
+        }
+      }
+    }
+  }
+  return { mask, ownerSettlement };
+}
+
+/** Extract exact fortified Voronoi edge segments where protected cells border ocean cells */
+export function buildSeawallSegments(
+  mesh: WorldMesh,
+  geo: WorldGeophysics,
+  ownerSettlement: Int32Array,
+  planetRadiusKm: number
+): SeawallSegment[] {
+  const segments: SeawallSegment[] = [];
+  let id = 0;
+
+  // Height is a physical response to the deepest inundation the wall must hold back.
+  // height = max(6m, ceil(|min protected elevation| + 8m surge margin))
+  const minProtectedElevation = new Map<number, number>();
+  for (let c = 0; c < mesh.cellCount; c++) {
+    if (!geo.isSeawallProtected[c]) continue;
+    const owner = ownerSettlement[c];
+    const e = geo.elevation[c];
+    const prev = minProtectedElevation.get(owner);
+    if (prev === undefined || e < prev) minProtectedElevation.set(owner, e);
+  }
+
+  for (let c = 0; c < mesh.cellCount; c++) {
+    if (!geo.isSeawallProtected[c]) continue;
+    // Hard guard: never raise a wall for a cell sitting comfortably above the surge band.
+    if (geo.elevation[c] >= 3) continue;
+    const owner = ownerSettlement[c];
+    const minE = minProtectedElevation.get(owner) ?? Math.min(geo.elevation[c], -1);
+    const heightM = Math.round(Math.max(6, Math.ceil(Math.abs(minE) + 8)) * 10) / 10;
+
+    const nbrs = mesh.neighbors[c];
+    for (let k = 0; k < nbrs.length; k++) {
+      const nb = nbrs[k];
+      if (geo.isWater[nb] === 1) {
+        const edge = findSharedEdge(mesh, c, nb);
+        if (!edge) continue;
+        const [ax, ay, bx, by] = edge;
+        const lenKm = worldUnitsToKm(bx - ax, by - ay, mesh.projectionWidth, mesh.lat[c], planetRadiusKm);
+        segments.push({
+          id: id++,
+          settlementId: owner,
+          protectedCellId: c,
+          waterCellId: nb,
+          ax,
+          ay,
+          bx,
+          by,
+          heightM,
+          lengthKm: Math.round(lenKm * 10) / 10,
+        });
+      }
+    }
+  }
+  return segments;
+}
+
+export function computeUrban(mesh: WorldMesh, geo: WorldGeophysics, params: GenerationParams,
+  planetRadiusKm: number, list: SettlementRecord[]) {
+  const N = mesh.cellCount;
+  const rng = new SeededRNG(`${params.preset}::${params.seed}::urban`);
+  for (const s of list) s.megaregionId = null;
   // ---------- Urban Density & Megaregion Sprawl ----------
   const cellUrbanDensity = new Float32Array(N);
   if (params.preset === 'ecumenopolis') {
@@ -708,7 +853,7 @@ export function generateSettlementsAndFactions(
     worldUnitsToKm(
       mesh.centroids[b.cellId * 2] - mesh.centroids[a.cellId * 2],
       mesh.centroids[b.cellId * 2 + 1] - mesh.centroids[a.cellId * 2 + 1],
-      mesh.width,
+      mesh.projectionWidth,
       mesh.lat[a.cellId],
       planetRadiusKm
     );
@@ -841,130 +986,6 @@ export function generateSettlementsAndFactions(
     });
   }
 
-  // Finalize initial tags
-  for (const s of list) {
-    s.tags = buildSettlementTags(s, mesh, geo, env, res);
-  }
-
-  return {
-    settlements: {
-      cellSettlement,
-      cellUrbanDensity,
-      list,
-      megaregions,
-    },
-    factions: {
-      cellFaction,
-      list: factionsList,
-    },
-  };
-}
-
-/**
- * Determine which cells should be protected behind Mega-Seawalls for a given sea-level offset,
- * keeping high-value coastal settlements dry as engineered polders.
- */
-export function computeProtectedCellMask(
-  mesh: WorldMesh,
-  geo: WorldGeophysics,
-  settlements: WorldSettlements,
-  seaLevelOffsetM: number
-): { mask: Uint8Array; ownerSettlement: Int32Array } {
-  const N = mesh.cellCount;
-  const mask = new Uint8Array(N);
-  const ownerSettlement = new Int32Array(N).fill(-1);
-
-  if (seaLevelOffsetM <= 0.5) {
-    return { mask, ownerSettlement };
-  }
-
-  // Storm-surge defense band. Only genuinely threatened shorelines qualify —
-  // a dry +10m hill behind the coast is never marked seawall-protected.
-  const DEFENSE_BAND_M = 3;
-
-  const bordersLiquid = (cell: number): boolean => {
-    for (const nb of mesh.neighbors[cell]) {
-      if (geo.isWater[nb] !== 0) return true;
-    }
-    return false;
-  };
-
-  for (const s of settlements.list) {
-    const meta = SETTLEMENT_TIER_META[s.tier];
-    if (!meta.highValueCoastal) continue;
-    const c = s.cellId;
-    const baseE = geo.baseElevation[c];
-    if (baseE < 0) continue; // was already marine (seastead / invalid tier)
-    if (!bordersLiquid(c) && geo.coastDistance[c] > 2) continue; // inland cities are not seawalled
-    const newE = baseE - seaLevelOffsetM;
-    if (newE < DEFENSE_BAND_M) {
-      mask[c] = 1;
-      ownerSettlement[c] = s.id;
-      // Protect the immediate low-lying urban ring for major coastal hubs only.
-      if (s.tier === 'Megacity' || s.tier === 'Orbital Elevator' || s.tier === 'Arcology') {
-        for (const nb of mesh.neighbors[c]) {
-          if (geo.baseElevation[nb] >= 0 && geo.baseElevation[nb] - seaLevelOffsetM < DEFENSE_BAND_M) {
-            mask[nb] = 1;
-            if (ownerSettlement[nb] === -1) ownerSettlement[nb] = s.id;
-          }
-        }
-      }
-    }
-  }
-  return { mask, ownerSettlement };
-}
-
-/** Extract exact fortified Voronoi edge segments where protected cells border ocean cells */
-export function buildSeawallSegments(
-  mesh: WorldMesh,
-  geo: WorldGeophysics,
-  ownerSettlement: Int32Array,
-  planetRadiusKm: number
-): SeawallSegment[] {
-  const segments: SeawallSegment[] = [];
-  let id = 0;
-
-  // Height is a physical response to the deepest inundation the wall must hold back.
-  // height = max(6m, ceil(|min protected elevation| + 8m surge margin))
-  const minProtectedElevation = new Map<number, number>();
-  for (let c = 0; c < mesh.cellCount; c++) {
-    if (!geo.isSeawallProtected[c]) continue;
-    const owner = ownerSettlement[c];
-    const e = geo.elevation[c];
-    const prev = minProtectedElevation.get(owner);
-    if (prev === undefined || e < prev) minProtectedElevation.set(owner, e);
-  }
-
-  for (let c = 0; c < mesh.cellCount; c++) {
-    if (!geo.isSeawallProtected[c]) continue;
-    // Hard guard: never raise a wall for a cell sitting comfortably above the surge band.
-    if (geo.elevation[c] >= 3) continue;
-    const owner = ownerSettlement[c];
-    const minE = minProtectedElevation.get(owner) ?? Math.min(geo.elevation[c], -1);
-    const heightM = Math.round(Math.max(6, Math.ceil(Math.abs(minE) + 8)) * 10) / 10;
-
-    const nbrs = mesh.neighbors[c];
-    for (let k = 0; k < nbrs.length; k++) {
-      const nb = nbrs[k];
-      if (geo.isWater[nb] === 1) {
-        const edge = findSharedEdge(mesh, c, nb);
-        if (!edge) continue;
-        const [ax, ay, bx, by] = edge;
-        const lenKm = worldUnitsToKm(bx - ax, by - ay, mesh.width, mesh.lat[c], planetRadiusKm);
-        segments.push({
-          id: id++,
-          settlementId: owner,
-          protectedCellId: c,
-          waterCellId: nb,
-          ax,
-          ay,
-          bx,
-          by,
-          heightM,
-          lengthKm: Math.round(lenKm * 10) / 10,
-        });
-      }
-    }
-  }
-  return segments;
+  for (let c = 0; c < N; c++) if (geo.isWater[c]) cellUrbanDensity[c] = 0;
+  return { cellUrbanDensity, megaregions };
 }

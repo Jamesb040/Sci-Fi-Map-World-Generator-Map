@@ -1,7 +1,12 @@
-import Delaunator from 'delaunator';
-import { clipPolygonToRect, Point2D, polygonArea2D, worldUnitsToKm } from '../math/geometry';
-import { SeededRNG } from '../math/rng';
-import { WorldMesh } from '../types';
+import Delaunator from "delaunator";
+import {
+  clipPolygonToRect,
+  Point2D,
+  polygonArea2D,
+  worldUnitsToKm,
+} from "../math/geometry";
+import { SeededRNG } from "../math/rng";
+import { RegionBounds, WorldMesh } from "../types";
 
 export const WORLD_WIDTH = 2000;
 export const WORLD_HEIGHT = 1000;
@@ -12,7 +17,7 @@ function triangleCircumcenter(
   bx: number,
   by: number,
   cx: number,
-  cy: number
+  cy: number,
 ): [number, number] {
   const ad = ax * ax + ay * ay;
   const bd = bx * bx + by * by;
@@ -29,16 +34,34 @@ function triangleCircumcenter(
 export function buildVoronoiMesh(
   targetCells: number,
   planetRadiusKm: number,
-  rng: SeededRNG
+  rng: SeededRNG,
+  region?: { bounds: RegionBounds; pins: [number, number][] },
 ): WorldMesh {
-  const width = WORLD_WIDTH;
-  const height = WORLD_HEIGHT;
-  const clampedTarget = Math.max(4000, Math.min(22000, Math.round(targetCells)));
+  const bounds = region?.bounds;
+  const spanX = bounds ? bounds.maxX - bounds.minX : WORLD_WIDTH;
+  const spanY = bounds ? bounds.maxY - bounds.minY : WORLD_HEIGHT;
+  const zoom = Math.min(WORLD_WIDTH / spanX, 1800 / spanY);
+  const width = spanX * zoom,
+    height = spanY * zoom;
+  const projectionWidth = WORLD_WIDTH * zoom;
+  const clampedTarget = Math.max(
+    4000,
+    Math.min(22000, Math.round(targetCells)),
+  );
 
   // Aspect-preserving jittered grid for organic, evenly-sized Voronoi cells
   const aspect = width / height;
-  const rows = Math.max(40, Math.round(Math.sqrt(clampedTarget / aspect)));
-  const cols = Math.max(80, Math.round(rows * aspect));
+  // Very tall or thin crops still need a usable cell budget. Aspect outside
+  // [1/6, 6] keeps roughly ±300 cells of slivers at the frame instead of
+  // inflating the whole document to 80k samples.
+  const densityAspect = Math.min(6, Math.max(1 / 6, aspect));
+  const rows = Math.max(
+    region ? 2 : 40,
+    Math.round(Math.sqrt(clampedTarget / densityAspect)),
+  );
+  const cols = region
+    ? Math.round(clampedTarget / rows)
+    : Math.max(80, Math.round(rows * aspect));
   const spacingX = width / cols;
   const spacingY = height / rows;
   const jitterX = spacingX * 0.42;
@@ -51,14 +74,42 @@ export function buildVoronoiMesh(
     for (let c = 0; c < cols; c++) {
       const bx = (c + 0.5) * spacingX;
       const by = (r + 0.5) * spacingY;
-      const x = Math.max(0.5, Math.min(width - 0.5, bx + rng.range(-jitterX, jitterX)));
-      const y = Math.max(0.5, Math.min(height - 0.5, by + rng.range(-jitterY, jitterY)));
+      const x = Math.max(
+        0.5,
+        Math.min(width - 0.5, bx + rng.range(-jitterX, jitterX)),
+      );
+      const y = Math.max(
+        0.5,
+        Math.min(height - 0.5, by + rng.range(-jitterY, jitterY)),
+      );
       ptsX.push(x);
       ptsY.push(y);
     }
   }
 
   const cellCount = ptsX.length;
+
+  // Pin city sites before triangulation, not by snapping their screen markers
+  // afterwards. Even two nearby authored cities must own distinct cells.
+  if (region) {
+    const taken = new Set<number>();
+    for (const [px, py] of region.pins) {
+      const x = (px - region.bounds.minX) * zoom,
+        y = (py - region.bounds.minY) * zoom;
+      let best = -1,
+        distance = Infinity;
+      for (let c = 0; c < cellCount; c++) {
+        const d = (ptsX[c] - x) ** 2 + (ptsY[c] - y) ** 2;
+        if (d < distance && !taken.has(c)) {
+          best = c;
+          distance = d;
+        }
+      }
+      taken.add(best);
+      ptsX[best] = x;
+      ptsY[best] = y;
+    }
+  }
 
   // Add exterior guard ring points so all interior Voronoi cells are closed and well-shaped
   const pad = Math.max(spacingX, spacingY) * 1.6;
@@ -92,9 +143,12 @@ export function buildVoronoiMesh(
     const b = triangles[t * 3 + 1];
     const c = triangles[t * 3 + 2];
     const [ux, uy] = triangleCircumcenter(
-      coords[a * 2], coords[a * 2 + 1],
-      coords[b * 2], coords[b * 2 + 1],
-      coords[c * 2], coords[c * 2 + 1]
+      coords[a * 2],
+      coords[a * 2 + 1],
+      coords[b * 2],
+      coords[b * 2 + 1],
+      coords[c * 2],
+      coords[c * 2 + 1],
     );
     triCX[t] = ux;
     triCY[t] = uy;
@@ -113,8 +167,8 @@ export function buildVoronoiMesh(
   const vertPool: number[] = [];
   const vertMap = new Map<string, number>();
   const getOrAddVertex = (x: number, y: number): number => {
-    const rx = Math.round(x * 20) / 20;
-    const ry = Math.round(y * 20) / 20;
+    const rx = x >= width - 1e-6 ? width : Math.round(x * 20) / 20;
+    const ry = y >= height - 1e-6 ? height : Math.round(y * 20) / 20;
     const key = `${rx},${ry}`;
     const existing = vertMap.get(key);
     if (existing !== undefined) return existing;
@@ -133,15 +187,15 @@ export function buildVoronoiMesh(
   const cellAreaKm2 = new Float32Array(cellCount);
   const isBorder = new Uint8Array(cellCount);
 
-  const kmPerUnitY = (Math.PI * planetRadiusKm) / height;
+  const kmPerUnitY = (Math.PI * planetRadiusKm) / (projectionWidth / 2);
 
   for (let p = 0; p < cellCount; p++) {
     const px = ptsX[p];
     const py = ptsY[p];
     centroids[p * 2] = px;
     centroids[p * 2 + 1] = py;
-    const pLat = 90 - (py / height) * 180;
-    const pLon = (px / width) * 360 - 180;
+    const pLat = (bounds?.maxLat ?? 90) - (py / projectionWidth) * 360;
+    const pLon = (px / projectionWidth) * 360 + (bounds?.minLon ?? -180);
     lat[p] = pLat;
     lon[p] = pLon;
 
@@ -184,7 +238,12 @@ export function buildVoronoiMesh(
     const vIdx: number[] = [];
     for (let i = 0; i < clipped.length; i++) {
       const pt = clipped[i];
-      if (pt.x <= 0.1 || pt.x >= width - 0.1 || pt.y <= 0.1 || pt.y >= height - 0.1) {
+      if (
+        pt.x <= 0.1 ||
+        pt.x >= width - 0.1 ||
+        pt.y <= 0.1 ||
+        pt.y >= height - 0.1
+      ) {
         touchesEdge = true;
       }
       const id = getOrAddVertex(pt.x, pt.y);
@@ -198,20 +257,30 @@ export function buildVoronoiMesh(
     neighbors[p] = nbrs;
     isBorder[p] = touchesEdge ? 1 : 0;
 
-    const cosLat = Math.max(0.22, Math.cos((pLat * Math.PI) / 180));
+    const cosLat = Math.max(
+      region ? 0 : 0.22,
+      Math.cos((pLat * Math.PI) / 180),
+    );
     const areaUnits = polygonArea2D(clipped);
-    cellAreaKm2[p] = Math.max(1, areaUnits * kmPerUnitY * kmPerUnitY * cosLat);
+    cellAreaKm2[p] = Math.max(
+      region ? 0 : 1,
+      areaUnits * kmPerUnitY * kmPerUnitY * cosLat,
+    );
 
     const lens: number[] = new Array(nbrs.length);
     for (let i = 0; i < nbrs.length; i++) {
       const [ax, ay, bx, by] = nbrEdgeWorld[i];
-      lens[i] = Math.max(0.5, worldUnitsToKm(bx - ax, by - ay, width, pLat, planetRadiusKm));
+      lens[i] = Math.max(
+        region ? 0 : 0.5,
+        worldUnitsToKm(bx - ax, by - ay, projectionWidth, pLat, planetRadiusKm),
+      );
     }
     edgeLengthsKm[p] = lens;
   }
 
   return {
     cellCount,
+    projectionWidth,
     width,
     height,
     centroids,
@@ -233,7 +302,7 @@ export function buildVoronoiMesh(
 export function findSharedEdge(
   mesh: WorldMesh,
   cellA: number,
-  cellB: number
+  cellB: number,
 ): [number, number, number, number] | null {
   const va = mesh.cellVertices[cellA];
   const vb = mesh.cellVertices[cellB];
@@ -252,7 +321,12 @@ export function findSharedEdge(
   if (shared.length >= 2) {
     const i0 = shared[0] * 2;
     const i1 = shared[1] * 2;
-    return [mesh.vertices[i0], mesh.vertices[i0 + 1], mesh.vertices[i1], mesh.vertices[i1 + 1]];
+    return [
+      mesh.vertices[i0],
+      mesh.vertices[i0 + 1],
+      mesh.vertices[i1],
+      mesh.vertices[i1 + 1],
+    ];
   }
   return null;
 }
@@ -270,6 +344,13 @@ export class SpatialIndex {
     this.mesh = mesh;
     this.cols = 100;
     this.rows = 50;
+    if (mesh.projectionWidth !== mesh.width || mesh.height !== 1000) {
+      this.cols = Math.max(
+        1,
+        Math.round(Math.sqrt((mesh.cellCount * mesh.width) / mesh.height) / 2),
+      );
+      this.rows = Math.max(1, Math.round(mesh.cellCount / this.cols / 4));
+    }
     this.cellW = mesh.width / this.cols;
     this.cellH = mesh.height / this.rows;
     this.buckets = Array.from({ length: this.cols * this.rows }, () => []);
@@ -277,14 +358,21 @@ export class SpatialIndex {
     for (let i = 0; i < mesh.cellCount; i++) {
       const x = mesh.centroids[i * 2];
       const y = mesh.centroids[i * 2 + 1];
-      const c = Math.max(0, Math.min(this.cols - 1, Math.floor(x / this.cellW)));
-      const r = Math.max(0, Math.min(this.rows - 1, Math.floor(y / this.cellH)));
+      const c = Math.max(
+        0,
+        Math.min(this.cols - 1, Math.floor(x / this.cellW)),
+      );
+      const r = Math.max(
+        0,
+        Math.min(this.rows - 1, Math.floor(y / this.cellH)),
+      );
       this.buckets[r * this.cols + c].push(i);
     }
   }
 
   findCell(x: number, y: number): number {
-    if (x < 0 || y < 0 || x > this.mesh.width || y > this.mesh.height) return -1;
+    if (x < 0 || y < 0 || x > this.mesh.width || y > this.mesh.height)
+      return -1;
     const c0 = Math.max(0, Math.min(this.cols - 1, Math.floor(x / this.cellW)));
     const r0 = Math.max(0, Math.min(this.rows - 1, Math.floor(y / this.cellH)));
 

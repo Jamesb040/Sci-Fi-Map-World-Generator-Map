@@ -66,8 +66,8 @@ export function computeEnvironment(
   for (let i = 0; i < N; i++) {
     const x = mesh.centroids[i * 2];
     const y = mesh.centroids[i * 2 + 1];
-    const u = x / mesh.width;
-    const v = y / mesh.height;
+    const u = mesh.regional ? (mesh.lon[i]+180)/360 : x / mesh.width;
+    const v = mesh.regional ? (90-mesh.lat[i])/180 : y / mesh.height;
     const lat = mesh.lat[i];
     const lon = mesh.lon[i];
     const absLat = Math.abs(lat);
@@ -107,6 +107,12 @@ export function computeEnvironment(
         temp += 8;
       }
     }
+    const climate = mesh.regional?.climate[i];
+    if (climate && climate.water === !!w) {
+      const lapse = w ? 0 : (elev-climate.elevation)*0.0062;
+      const warming = params.preset === 'future_earth' ? (seaLevelOffsetM-mesh.regional!.seaLevel)*0.088 : 0;
+      temp = 0.78*(climate.temperature-lapse+warming) + 0.22*temp;
+    }
     env.temperatureC[i] = Math.round(temp * 10) / 10;
 
     // 2. Moisture (0..1)
@@ -144,6 +150,7 @@ export function computeEnvironment(
           : 1.0;
       moist = clamp((band + coastMoist + mNoise + riverBonus + orographic + warmingDry) * presetScale, 0.02, 1);
     }
+    if (climate && !w && !climate.water) moist = climate.moisture*0.72+moist*0.28;
     env.moisture[i] = moist;
 
     // 3. Breathability & Atmosphere Status

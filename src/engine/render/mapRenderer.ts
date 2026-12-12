@@ -1,3 +1,5 @@
+import {frontlines,drawOrbit,drawExits} from './strategic';
+import { cityById } from '../types';
 import {
   BIOME_CATALOG,
   HAZARD_COLORS,
@@ -78,6 +80,10 @@ interface EcoBlock {
 
 interface GeoCache {
   world: WorldState;
+  political: WorldState['factions'];
+  territory: HTMLCanvasElement;
+  urban: Float32Array;
+  routes: WorldState['networks']['routes'];
   coastChains: number[][];
   coastBBoxes: BBox[];
   coastClosed: boolean[];
@@ -97,6 +103,8 @@ interface GeoCache {
   elevationContours: Array<{ pts: number[]; band: number; bbox: BBox }>;
   rivers: RiverGeo[];
   routePaths: Map<number, number[]>;
+  riverRecords: WorldState['geophysics']['rivers'];
+  citySpecks: Speck[];
   hillshade: HTMLCanvasElement;
   urbanGlow: HTMLCanvasElement;
   specks: Speck[];
@@ -119,11 +127,6 @@ const LIGHT_MODES_ALPHA: Record<BaseLayerMode, number> = {
   resources: 0.14,
   sprawl: 1.0,
 };
-
-function hexToRgb(hex: string): [number, number, number] {
-  const n = parseInt(hex.replace('#', ''), 16);
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-}
 
 function mix(a: number, b: number, t: number): number {
   return a + (b - a) * t;
@@ -257,6 +260,7 @@ function seededNoise1(i: number): number {
 export class MapRenderer {
   private baseCanvas: HTMLCanvasElement;
   private baseCtx: CanvasRenderingContext2D;
+  private fronts?: {political: WorldState["factions"]; rivers:WorldState["geophysics"]["rivers"]; paths:Path2D[]};
   private cache: GeoCache | null = null;
   private colorCache: { world: WorldState; mode: BaseLayerMode; colors: Uint8Array } | null = null;
   private bakedMode: BaseLayerMode | null = null;
@@ -283,8 +287,197 @@ export class MapRenderer {
     return pts;
   }
 
+  private buildTransitCache(world: WorldState, citySpecks: Speck[]) {
+    const { mesh, meta, networks } = world;
+    const techs = new Map(networks.transitTechs.map(t => [t.id, t]));
+    // Smoothed route splines
+    const routePaths = new Map<number, number[]>();
+    for (const route of world.networks.routes) {
+      if (route.disrupted || route.cellPath.length < 2) continue;
+      const tech = techs.get(route.techId);
+      const pts: number[] = [];
+      for (const cell of route.cellPath) {
+        pts.push(mesh.centroids[cell * 2], mesh.centroids[cell * 2 + 1]);
+      }
+      if (pts.length === 4 && tech?.lineStyle === 'arc' && !['orbital_arc', 'instant_link'].includes(tech.physicsMode)) {
+        pts.splice(2, 0, (pts[0] + pts[2]) / 2, (pts[1] + pts[3]) / 2);
+      }
+      routePaths.set(route.id, tech?.physicsMode === 'aero_corridor' ? chaikin(pts, false, 2) : catmullRom(pts, 4));
+    }
+
+    const specks = citySpecks.slice();
+    const urng = new SeededRNG(`${meta.seed}::${meta.preset}::corridor`);
+    // Linear corridor lights along Maglev/Hyperloop routes
+    for (const route of world.networks.routes) {
+      if (techs.get(route.techId)?.physicsMode !== 'surface_path') continue;
+      const path = routePaths.get(route.id);
+      if (!path) continue;
+      const densityScale = route.capacityIndex > 0.65 ? 1 : 0.6;
+      for (let i = 0; i < path.length - 2; i += 2) {
+        if (urng.next() > 0.14 * densityScale) continue;
+        const x = path[i] + urng.range(-1.15, 1.15);
+        const y = path[i + 1] + urng.range(-1.15, 1.15);
+        const a = urng.range(0.12, 0.42);
+        const cellId = this.cellIndex ? this.cellIndex.findCell(x, y) : -1;
+        specks.push({
+          x,
+          y,
+          size: urng.range(0.14, 0.42),
+          alpha: a,
+          color: `rgba(255,218,158,${a.toFixed(2)})`,
+          cellId,
+        });
+        if (specks.length >= 12000) break;
+      }
+    }
+
+    return { routePaths, specks };
+  }
+
+  private buildBorders({mesh, factions, geophysics}: WorldState, land: Path2D) {
+    // Territory color is an independent raster. Painting a claim must not
+    // rebake bathymetry, shaded relief, organic coastlines or urban glow.
+    const territory = document.createElement('canvas');
+    territory.width = mesh.width * RASTER_SCALE;
+    territory.height = mesh.height * RASTER_SCALE;
+    const ctx = territory.getContext('2d')!;
+    ctx.scale(RASTER_SCALE, RASTER_SCALE);
+    for (const water of [true, false]) {
+      ctx.save();
+      if (!water) ctx.clip(land, 'evenodd');
+      ctx.globalAlpha = water ? 0.42 : 0.68;
+      for (const faction of factions.list) {
+        const path = new Path2D();
+        for (const c of faction.territoryCells) {
+          if (Boolean(geophysics.isWater[c]) === water) this.addPolyToPath(path,mesh,c);
+        }
+        ctx.fillStyle = faction.color;
+        ctx.fill(path);
+      }
+      ctx.restore();
+    }
+    const segments: Array<[number, number, number, number]> = [];
+    for (let c = 0; c < mesh.cellCount; c++) {
+      for (const nb of mesh.neighbors[c]) {
+        if (nb <= c || factions.cellFaction[c] === factions.cellFaction[nb]) continue;
+        if (geophysics.isWater[c] !== geophysics.isWater[nb]) continue;
+        const edge = findSharedEdge(mesh,c,nb);
+        if (edge) segments.push(edge);
+      }
+    }
+    const borderChains = stitchSegments(segments).map(raw => chaikin(raw,isClosed(raw,0.6),2));
+    return { territory, political:factions, borderChains, borderBBoxes:borderChains.map(p=>polylineBBox(p)),
+      borderClosed:borderChains.map(p=>isClosed(p,0.6)) };
+  }
+
+  private buildUrban(world: WorldState, landMaskPath: Path2D) {
+    const { mesh, geophysics:geo, meta } = world;
+    // ---------------- Urban glow & deterministic city-light specks ----------------
+    const specks: Speck[] = [];
+    const settlementGlow = new Map<number, number>();
+    const settlementRadius = new Map<number, number>();
+    const urng = new SeededRNG(`${meta.seed}::${meta.preset}::citylights`);
+    const preset = meta.preset;
+    const lightRGB: [number, number, number] =
+      preset === 'ecumenopolis'
+        ? [255, 228, 170]
+        : preset === 'exoplanet'
+        ? [206, 226, 250]
+        : preset === 'alien_biosphere'
+        ? [176, 236, 216]
+        : [255, 202, 132];
+
+    const addCluster = (cx: number, cy: number, count: number, sigma: number, alphaBase: number) => {
+      for (let k = 0; k < count && specks.length < 12000; k++) {
+        const ang = urng.next() * Math.PI * 2;
+        const rad = Math.sqrt(urng.next()) * sigma;
+        const x = cx + Math.cos(ang) * rad;
+        const y = cy + Math.sin(ang) * rad * 0.86;
+        const core = 1 - Math.min(1, rad / Math.max(0.001, sigma));
+        const a = clamp(alphaBase * (0.25 + urng.next() * 0.75) * (0.45 + core * 0.75), 0.06, 0.9);
+        const jitter = urng.range(-16, 16);
+        const col = `rgba(${clamp(Math.round(lightRGB[0] + jitter), 0, 255)},${clamp(
+          Math.round(lightRGB[1] + jitter * 0.6),
+          0,
+          255
+        )},${clamp(Math.round(lightRGB[2] + jitter * 0.3), 0, 255)},${a.toFixed(2)})`;
+        const cellId = this.cellIndex ? this.cellIndex.findCell(x, y) : -1;
+        specks.push({
+          x,
+          y,
+          size: 0.16 + Math.pow(urng.next(), 1.9) * 0.5,
+          alpha: a,
+          color: col,
+          cellId,
+        });
+      }
+    };
+
+    for (const s of world.settlements.list) {
+      if (geo.isWater[s.cellId] !== 0) continue;
+      const cx = mesh.centroids[s.cellId * 2];
+      const cy = mesh.centroids[s.cellId * 2 + 1];
+      const sigma = clamp(Math.sqrt(s.population) / 900 + 0.9, 0.9, 7.5);
+      const count = clamp(Math.round(Math.log10(s.population + 10) * 22), 20, 150);
+      const densityPeak = preset === 'ecumenopolis' ? 1 : clamp(Math.sqrt(s.population) / 5200 + 0.28, 0.28, 0.95);
+      settlementGlow.set(s.id, densityPeak);
+      settlementRadius.set(s.id, Math.max(2.2, sigma * (preset === 'ecumenopolis' ? 3.4 : 2.4)));
+      addCluster(cx, cy, count, sigma, 0.55);
+      if (SETTLEMENT_TIER_META[s.tier].rank <= 3) {
+        const satellites = clamp(Math.round(Math.log10(s.population + 10) * 1.1), 1, 3);
+        for (let k = 0; k < satellites; k++) {
+          const ang = urng.next() * Math.PI * 2;
+          const dist = sigma * urng.range(1.1, 2.6);
+          addCluster(
+            cx + Math.cos(ang) * dist,
+            cy + Math.sin(ang) * dist * 0.8,
+            Math.round(count * urng.range(0.16, 0.36)),
+            sigma * 0.4,
+            0.3
+          );
+        }
+      }
+    }
+
+    // Baked soft glow at high resolution
+    const uCanvas = document.createElement('canvas');
+    uCanvas.width = Math.round(mesh.width * URBAN_SCALE);
+    uCanvas.height = Math.round(mesh.height * URBAN_SCALE);
+    const uctx = uCanvas.getContext('2d')!;
+    const us = URBAN_SCALE;
+    uctx.setTransform(us, 0, 0, us, 0, 0);
+    uctx.save();
+    uctx.clip(landMaskPath, 'evenodd');
+
+    for (const s of world.settlements.list) {
+      if (geo.isWater[s.cellId] !== 0) continue;
+      const cx = mesh.centroids[s.cellId * 2];
+      const cy = mesh.centroids[s.cellId * 2 + 1];
+      const sigma = clamp(Math.sqrt(s.population) / 900 + 0.9, 0.9, 7.5);
+      const radius = Math.max(2.0, sigma * (preset === 'ecumenopolis' ? 2.8 : 1.9));
+      const grad = uctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
+      const strength = preset === 'ecumenopolis' ? 0.5 : 0.44;
+      grad.addColorStop(0, `rgba(255, 206, 136, ${strength})`);
+      grad.addColorStop(0.32, `rgba(248, 178, 96, ${strength * 0.42})`);
+      grad.addColorStop(1, 'rgba(248, 168, 88, 0)');
+      uctx.fillStyle = grad;
+      uctx.beginPath();
+      uctx.arc(cx, cy, radius, 0, Math.PI * 2);
+      uctx.fill();
+    }
+
+    for (const s of specks) {
+      uctx.fillStyle = s.color;
+      const sz = Math.max(0.26, s.size * 0.9);
+      uctx.fillRect(s.x - sz * 0.5, s.y - sz * 0.5, sz, sz);
+    }
+    uctx.restore();
+
+    return { urban:world.settlements.cellUrbanDensity, citySpecks:specks, urbanGlow:uCanvas, settlementGlow, settlementRadius };
+  }
+
   private buildGeoCache(world: WorldState): GeoCache {
-    const { mesh, geophysics: geo, factions, meta } = world;
+    const { mesh, geophysics: geo, meta } = world;
     const rng = new SeededRNG(
       `${meta.seed}::${meta.preset}::${meta.seaLevelOffsetM}::carto`
     );
@@ -293,7 +486,6 @@ export class MapRenderer {
     const lakeSegs: Array<[number, number, number, number]> = [];
     const landPerimeterSegs: Array<[number, number, number, number]> = [];
     const lakePerimeterSegs: Array<[number, number, number, number]> = [];
-    const borderSegs: Array<[number, number, number, number]> = [];
     const plateSegs: Array<[number, number, number, number]> = [];
     const bathySegs = new Map<number, Array<[number, number, number, number]>>();
     const contourSegs = new Map<number, Array<[number, number, number, number]>>();
@@ -309,7 +501,6 @@ export class MapRenderer {
 
     for (let c = 0; c < mesh.cellCount; c++) {
       const cw = geo.isWater[c];
-      const cf = factions.cellFaction[c];
       const cPlate = geo.tectonicPlate[c];
       const cBand = bathyBand(geo.elevation[c]);
       const cContour = cw === 0 ? Math.floor(geo.elevation[c] / 400) : 0;
@@ -346,11 +537,6 @@ export class MapRenderer {
           if (isSeaBoundary) coastSegs.push(edge);
           else lakeSegs.push(edge);
         } else if (cw === 0 && nw === 0) {
-          const nf = factions.cellFaction[nb];
-          if (cf !== nf && (cf !== -1 || nf !== -1)) {
-            const edge = findSharedEdge(mesh, c, nb);
-            if (edge) borderSegs.push(edge);
-          }
           if (cPlate !== geo.tectonicPlate[nb]) {
             const edge = findSharedEdge(mesh, c, nb);
             if (edge) plateSegs.push(edge);
@@ -411,7 +597,7 @@ export class MapRenderer {
 
     const coast = smoothChains(coastSegs, 0.032);
     const lakes = smoothChains(lakeSegs, 0.05);
-    const borders = smoothChains(borderSegs, 0.045);
+
 
     const landRings = closeChainsAlongPerimeter(coast.chains, coast.closedFlags, landPerimeterSegs);
     const landPath = new Path2D();
@@ -479,45 +665,44 @@ export class MapRenderer {
       }
     }
 
-    // Smoothed route splines
-    const routePaths = new Map<number, number[]>();
-    for (const route of world.networks.routes) {
-      if (route.type === 'suborbital') continue;
-      const pts: number[] = [];
-      for (const cell of route.cellPath) {
-        pts.push(mesh.centroids[cell * 2], mesh.centroids[cell * 2 + 1]);
-      }
-      routePaths.set(route.id, catmullRom(pts, 4));
-    }
-
-    // Rivers: trimmed at liquid cells, spline-smoothed, with a data-driven width profile
+    // Split through-flow at lake shores; use the shared edge, not the last
+    // inland centroid, as each mouth. Overlap the stylized coast slightly.
     const rivers: RiverGeo[] = [];
     for (const rv of geo.rivers) {
-      let cells = rv.cellPath.slice();
-      while (cells.length > 0 && geo.isWater[cells[cells.length - 1]] !== 0) cells.pop();
-      while (cells.length > 0 && geo.isWater[cells[0]] !== 0) cells.shift();
-      if (cells.length < 2) continue;
-      const rawPts: number[] = [];
-      const fluxProfile: number[] = [];
-      for (const cell of cells) {
-        rawPts.push(mesh.centroids[cell * 2], mesh.centroids[cell * 2 + 1]);
-        fluxProfile.push(Math.max(1, geo.riverFlux[cell]));
+      const cells = rv.cellPath;
+      for (let i = 0; i < cells.length;) {
+        if (geo.isWater[cells[i]]) { i++; continue; }
+        const raw: number[] = [], flux: number[] = [];
+        const shore = (land: number, water: number) => {
+          const edge = findSharedEdge(mesh, land, water);
+          const wx = mesh.centroids[2 * water], wy = mesh.centroids[2 * water + 1];
+          raw.push(edge ? (edge[0] + edge[2]) * 0.41 + wx * 0.18 : wx,
+                   edge ? (edge[1] + edge[3]) * 0.41 + wy * 0.18 : wy);
+          flux.push(geo.riverFlux[land]);
+        };
+        if (i > 0) shore(cells[i], cells[i - 1]);
+        while (i < cells.length && !geo.isWater[cells[i]]) {
+          const cell = cells[i++];
+          raw.push(mesh.centroids[2 * cell], mesh.centroids[2 * cell + 1]);
+          flux.push(Math.min(rv.maxFlux, geo.riverFlux[cell]));
+        }
+        if (i < cells.length) shore(cells[i - 1], cells[i]);
+        if (flux.length < 2) continue;
+        const samples = flux.length === 2 ? 1 : 8;
+        const pts = catmullRom(raw, samples);
+        const widths: number[] = [];
+        for (let j = 0; j < pts.length / 2; j++) {
+          const a = Math.floor(j / samples), t = j / samples - a;
+          const f = flux[a] * (1 - t) + (flux[a + 1] ?? flux[a]) * t;
+          widths.push(clamp(0.34 + Math.sqrt(f) * 0.24, 0.4, 3.5));
+        }
+        rivers.push({ pts, widths, bbox: polylineBBox(pts) });
       }
-      const samples = 4;
-      const pts = catmullRom(rawPts, samples);
-      const widths: number[] = [];
-      const sampleCount = pts.length >> 1;
-      for (let i = 0; i < sampleCount; i++) {
-        const srcIdx = Math.min(fluxProfile.length - 1, Math.round(i / samples));
-        const flux = fluxProfile[srcIdx];
-        widths.push(clamp(0.62 + Math.pow(flux, 0.4) * 0.15, 0.62, 3.1));
-      }
-      if (pts.length >= 4) rivers.push({ pts, widths, bbox: polylineBBox(pts) });
     }
 
     // ---------------- Hillshade (NW-lit physical relief) ----------------
-    const hw = 1000;
-    const hh = 500;
+    const hw = Math.ceil(mesh.width/2);
+    const hh = Math.ceil(mesh.height/2);
     const hs = hw / mesh.width;
     const hCanvas = document.createElement('canvas');
     hCanvas.width = hw;
@@ -588,131 +773,8 @@ export class MapRenderer {
       hctx.stroke(path);
     }
 
-    // ---------------- Urban glow & deterministic city-light specks ----------------
-    const specks: Speck[] = [];
-    const settlementGlow = new Map<number, number>();
-    const settlementRadius = new Map<number, number>();
-    const urng = new SeededRNG(`${meta.seed}::${meta.preset}::citylights`);
+    const urban = this.buildUrban(world, landMaskPath);
     const preset = meta.preset;
-    const lightRGB: [number, number, number] =
-      preset === 'ecumenopolis'
-        ? [255, 228, 170]
-        : preset === 'exoplanet'
-        ? [206, 226, 250]
-        : preset === 'alien_biosphere'
-        ? [176, 236, 216]
-        : [255, 202, 132];
-
-    const addCluster = (cx: number, cy: number, count: number, sigma: number, alphaBase: number) => {
-      for (let k = 0; k < count && specks.length < 12000; k++) {
-        const ang = urng.next() * Math.PI * 2;
-        const rad = Math.sqrt(urng.next()) * sigma;
-        const x = cx + Math.cos(ang) * rad;
-        const y = cy + Math.sin(ang) * rad * 0.86;
-        const core = 1 - Math.min(1, rad / Math.max(0.001, sigma));
-        const a = clamp(alphaBase * (0.25 + urng.next() * 0.75) * (0.45 + core * 0.75), 0.06, 0.9);
-        const jitter = urng.range(-16, 16);
-        const col = `rgba(${clamp(Math.round(lightRGB[0] + jitter), 0, 255)},${clamp(
-          Math.round(lightRGB[1] + jitter * 0.6),
-          0,
-          255
-        )},${clamp(Math.round(lightRGB[2] + jitter * 0.3), 0, 255)},${a.toFixed(2)})`;
-        const cellId = this.cellIndex ? this.cellIndex.findCell(x, y) : -1;
-        specks.push({
-          x,
-          y,
-          size: 0.16 + Math.pow(urng.next(), 1.9) * 0.5,
-          alpha: a,
-          color: col,
-          cellId,
-        });
-      }
-    };
-
-    for (const s of world.settlements.list) {
-      if (geo.isWater[s.cellId] !== 0) continue;
-      const cx = mesh.centroids[s.cellId * 2];
-      const cy = mesh.centroids[s.cellId * 2 + 1];
-      const sigma = clamp(Math.sqrt(s.population) / 900 + 0.9, 0.9, 7.5);
-      const count = clamp(Math.round(Math.log10(s.population + 10) * 22), 20, 150);
-      const densityPeak = preset === 'ecumenopolis' ? 1 : clamp(Math.sqrt(s.population) / 5200 + 0.28, 0.28, 0.95);
-      settlementGlow.set(s.id, densityPeak);
-      settlementRadius.set(s.id, Math.max(2.2, sigma * (preset === 'ecumenopolis' ? 3.4 : 2.4)));
-      addCluster(cx, cy, count, sigma, 0.55);
-      if (SETTLEMENT_TIER_META[s.tier].rank <= 3) {
-        const satellites = clamp(Math.round(Math.log10(s.population + 10) * 1.1), 1, 3);
-        for (let k = 0; k < satellites; k++) {
-          const ang = urng.next() * Math.PI * 2;
-          const dist = sigma * urng.range(1.1, 2.6);
-          addCluster(
-            cx + Math.cos(ang) * dist,
-            cy + Math.sin(ang) * dist * 0.8,
-            Math.round(count * urng.range(0.16, 0.36)),
-            sigma * 0.4,
-            0.3
-          );
-        }
-      }
-    }
-
-    // Linear corridor lights along Maglev/Hyperloop routes
-    for (const route of world.networks.routes) {
-      if (route.type !== 'maglev') continue;
-      const path = routePaths.get(route.id);
-      if (!path) continue;
-      const densityScale = route.capacityIndex > 0.65 ? 1 : 0.6;
-      for (let i = 0; i < path.length - 2; i += 2) {
-        if (urng.next() > 0.14 * densityScale) continue;
-        const x = path[i] + urng.range(-1.15, 1.15);
-        const y = path[i + 1] + urng.range(-1.15, 1.15);
-        const a = urng.range(0.12, 0.42);
-        const cellId = this.cellIndex ? this.cellIndex.findCell(x, y) : -1;
-        specks.push({
-          x,
-          y,
-          size: urng.range(0.14, 0.42),
-          alpha: a,
-          color: `rgba(${lightRGB[0]},${lightRGB[1]},${lightRGB[2]},${a.toFixed(2)})`,
-          cellId,
-        });
-        if (specks.length >= 12000) break;
-      }
-    }
-
-    // Baked soft glow at high resolution
-    const uCanvas = document.createElement('canvas');
-    uCanvas.width = Math.round(2000 * URBAN_SCALE);
-    uCanvas.height = Math.round(1000 * URBAN_SCALE);
-    const uctx = uCanvas.getContext('2d')!;
-    const us = URBAN_SCALE;
-    uctx.setTransform(us, 0, 0, us, 0, 0);
-    uctx.save();
-    uctx.clip(landMaskPath, 'evenodd');
-
-    for (const s of world.settlements.list) {
-      if (geo.isWater[s.cellId] !== 0) continue;
-      const cx = mesh.centroids[s.cellId * 2];
-      const cy = mesh.centroids[s.cellId * 2 + 1];
-      const sigma = clamp(Math.sqrt(s.population) / 900 + 0.9, 0.9, 7.5);
-      const radius = Math.max(2.0, sigma * (preset === 'ecumenopolis' ? 2.8 : 1.9));
-      const grad = uctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
-      const strength = preset === 'ecumenopolis' ? 0.5 : 0.44;
-      grad.addColorStop(0, `rgba(255, 206, 136, ${strength})`);
-      grad.addColorStop(0.32, `rgba(248, 178, 96, ${strength * 0.42})`);
-      grad.addColorStop(1, 'rgba(248, 168, 88, 0)');
-      uctx.fillStyle = grad;
-      uctx.beginPath();
-      uctx.arc(cx, cy, radius, 0, Math.PI * 2);
-      uctx.fill();
-    }
-
-    for (const s of specks) {
-      uctx.fillStyle = s.color;
-      const sz = Math.max(0.26, s.size * 0.9);
-      uctx.fillRect(s.x - sz * 0.5, s.y - sz * 0.5, sz, sz);
-    }
-    uctx.restore();
-
     // ---------------- Ecumenopolis architectural detail ----------------
     const ecoSeams: number[][] = [];
     const ecoSeamBoxes: BBox[] = [];
@@ -775,22 +837,19 @@ export class MapRenderer {
       lakeRings,
       lakePaths,
       lakeColors,
-      borderChains: borders.chains,
-      borderBBoxes: borders.boxes,
-      borderClosed: borders.closedFlags,
+      ...this.buildBorders(world,landMaskPath),
       bathyChains,
       elevationContours,
       rivers,
-      routePaths,
+      riverRecords: geo.rivers,
+      ...urban,
+      ...this.buildTransitCache(world, urban.citySpecks),
+      routes: world.networks.routes,
       hillshade: hCanvas,
-      urbanGlow: uCanvas,
-      specks,
       ecoSeams,
       ecoSeamBoxes,
       ecoBlocks,
       cellShade,
-      settlementGlow,
-      settlementRadius,
     };
   }
 
@@ -833,21 +892,39 @@ export class MapRenderer {
   }
 
   private ensureGeo(world: WorldState): GeoCache {
-    if (this.cache && this.cache.world === world) return this.cache;
+    // Transit edits retain the terrain and river records. A live sea-level
+    // change replaces rivers even when the mesh itself is mutated in place.
+    if (this.cache?.world.mesh === world.mesh && this.cache.riverRecords === world.geophysics.rivers) {
+      const cache = this.cache;
+      if (cache.political !== world.factions) {
+        Object.assign(cache, this.buildBorders(world, cache.landMaskPath));
+      }
+      const urbanChanged = cache.urban !== world.settlements.cellUrbanDensity;
+      if (urbanChanged) {
+        Object.assign(cache, this.buildUrban(world,cache.landMaskPath));
+      }
+      const routes = world.networks.routes;
+      const pathsChanged = cache.routes !== routes && (routes.length !== cache.routes.length ||
+        routes.some((r,i) => r.cellPath !== cache.routes[i].cellPath || r.techId !== cache.routes[i].techId));
+      if (urbanChanged || pathsChanged) Object.assign(cache, this.buildTransitCache(world,cache.citySpecks));
+      cache.routes = routes;
+      cache.world = world;
+      return this.cache;
+    }
     this.cellIndex = new SpatialIndex(world.mesh);
     this.cache = this.buildGeoCache(world);
     this.bakedMode = null;
+    this.colorCache = null;
     return this.cache;
   }
 
   // ---------------------------------------------------------------- cell palette
 
   private buildColors(world: WorldState, mode: BaseLayerMode): Uint8Array {
-    const { mesh, geophysics: geo, environment: env, resources: res, factions, meta } = world;
+    const { mesh, geophysics: geo, environment: env, resources: res, meta } = world;
     const N = mesh.cellCount;
     const out = new Uint8Array(N * 3);
     const bands = oceanBands(mode, meta.preset);
-    const factionColors = factions.list.map((f) => hexToRgb(f.color));
 
     for (let i = 0; i < N; i++) {
       const w = geo.isWater[i];
@@ -900,17 +977,9 @@ export class MapRenderer {
           b = hc[2];
         } else if (mode === 'factions') {
           const base = 54 + clamp(elev / 5200, 0, 1) * 44;
-          const fid = factions.cellFaction[i];
-          const fc = fid >= 0 ? factionColors[fid] : null;
-          if (fc) {
-            r = mix(base * 0.9, fc[0], 0.68);
-            g = mix(base * 0.94, fc[1], 0.68);
-            b = mix(base * 1.0, fc[2], 0.68);
-          } else {
-            r = base * 0.72;
-            g = base * 0.74;
-            b = base * 0.78;
-          }
+          r = base * 0.72;
+          g = base * 0.74;
+          b = base * 0.78;
         } else if (mode === 'hazards') {
           const base = 38 + clamp(elev / 6000, 0, 1) * 34;
           r = base * 0.86;
@@ -1211,6 +1280,8 @@ export class MapRenderer {
   }
 
   private bakeBase(world: WorldState, cache: GeoCache, mode: BaseLayerMode): void {
+    this.baseCanvas.width=Math.ceil(world.mesh.width*RASTER_SCALE);
+    this.baseCanvas.height=Math.ceil(world.mesh.height*RASTER_SCALE);
     this.paintBase(this.baseCtx, RASTER_SCALE, world, cache, mode);
     this.bakedMode = mode;
   }
@@ -1260,6 +1331,8 @@ export class MapRenderer {
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(this.baseCanvas, 0, 0, world.mesh.width, world.mesh.height);
 
+    if (layers.baseMode === 'factions') ctx.drawImage(cache.territory,0,0,world.mesh.width,world.mesh.height);
+
     // Physical relief composite
     if (layers.hillshade) {
       ctx.save();
@@ -1304,7 +1377,7 @@ export class MapRenderer {
     }
 
     if (selectedSettlementId !== null) {
-      const s = world.settlements.list[selectedSettlementId];
+      const s = cityById(world.settlements, selectedSettlementId)!;
       if (s) {
         const sx = world.mesh.centroids[s.cellId * 2];
         const sy = world.mesh.centroids[s.cellId * 2 + 1];
@@ -1375,21 +1448,23 @@ export class MapRenderer {
     // 1. Graticule + equatorial launch corridor + tidal-lock markers
     if (layers.graticule) {
       ctx.save();
-      const eqY = mesh.height * 0.5;
-      const bandH = (12 / 180) * mesh.height;
+      ctx.beginPath();ctx.rect(0,0,mesh.width,mesh.height);ctx.clip();
+      const dx=((meta.regionBounds?.minLon??-180)+180)*mesh.projectionWidth/360;
+      const eqY = (meta.regionBounds?.maxLat??90)*mesh.projectionWidth/360;
+      const bandH = mesh.projectionWidth/30;
       ctx.fillStyle = 'rgba(242, 193, 102, 0.035)';
       ctx.fillRect(0, eqY - bandH, mesh.width, bandH * 2);
       ctx.strokeStyle = 'rgba(180, 202, 224, 0.075)';
       ctx.lineWidth = 0.7 * invZ;
       for (let lon = -150; lon <= 150; lon += 30) {
-        const x = ((lon + 180) / 360) * mesh.width;
+        const x = ((lon + 180) / 360) * mesh.projectionWidth-dx;
         ctx.beginPath();
         ctx.moveTo(x, 0);
         ctx.lineTo(x, mesh.height);
         ctx.stroke();
       }
       for (let lat = -60; lat <= 60; lat += 30) {
-        const y = ((90 - lat) / 180) * mesh.height;
+        const y = eqY-lat*mesh.projectionWidth/360;
         ctx.beginPath();
         ctx.moveTo(0, y);
         ctx.lineTo(mesh.width, y);
@@ -1403,9 +1478,9 @@ export class MapRenderer {
       ctx.stroke();
       ctx.setLineDash([]);
       if (meta.tidalLock) {
-        const subX = ((meta.substellarLon + 180) / 360) * mesh.width;
-        const termW = ((((meta.substellarLon - 90) % 360) + 540) % 360 / 360) * mesh.width;
-        const termE = ((((meta.substellarLon + 90) % 360) + 540) % 360 / 360) * mesh.width;
+        const subX = ((meta.substellarLon + 180) / 360) * mesh.projectionWidth-dx;
+        const termW = ((((meta.substellarLon - 90) % 360) + 540) % 360 / 360) * mesh.projectionWidth-dx;
+        const termE = ((((meta.substellarLon + 90) % 360) + 540) % 360 / 360) * mesh.projectionWidth-dx;
         ctx.strokeStyle = 'rgba(124, 209, 224, 0.3)';
         ctx.lineWidth = 1.2 * invZ;
         ctx.setLineDash([8 * invZ, 6 * invZ]);
@@ -1656,27 +1731,46 @@ export class MapRenderer {
         meta.preset === 'alien_biosphere'
           ? [84, 178, 186]
           : meta.preset === 'ecumenopolis'
-          ? [96, 156, 166]
-          : [86, 168, 208];
+          ? [66, 192, 208]
+          : [55, 174, 224];
+      // Stroke all banks before filling so confluences have no dark seam.
+      const visible: { ribbon: Path2D; inner: Path2D }[] = [];
+      ctx.strokeStyle = 'rgba(5, 18, 30, 0.58)';
+      ctx.lineWidth = Math.max(0.72 * invZ, 0.28);
       for (const rv of cache.rivers) {
         if (!bboxOverlaps(rv.bbox, view)) continue;
         const widthsWorld = rv.widths.map(
-          (w) => Math.max(0.34, Math.min(w * 1.55, 3.4) * invZ * clamp(1.0 + zoom * 0.12, 1.0, 1.9))
+          (w) => w * invZ * clamp(1.08 + zoom * 0.29, 1.2, 3.2)
         );
         const ribbon = buildRibbonPath(rv.pts, widthsWorld);
+        ctx.stroke(ribbon);
+        visible.push({ ribbon, inner: buildRibbonPath(rv.pts, widthsWorld.map(w => w * 0.38)) });
+      }
+      for (const { ribbon, inner } of visible) {
         ctx.fillStyle = `rgba(${riverColor[0] + 18}, ${riverColor[1] + 18}, ${riverColor[2] + 14}, 0.95)`;
         ctx.fill(ribbon);
-        ctx.strokeStyle = 'rgba(5, 18, 30, 0.42)';
-        ctx.lineWidth = Math.max(0.22 * invZ, 0.12);
-        ctx.stroke(ribbon);
-        // Subtle sunlit inner channel
-        const inner = buildRibbonPath(rv.pts, widthsWorld.map((w) => w * 0.38));
         ctx.fillStyle = 'rgba(178, 226, 244, 0.28)';
         ctx.fill(inner);
       }
       ctx.restore();
     }
 
+    if(layers.frontlines){
+      if(this.fronts?.political!==world.factions||this.fronts.rivers!==geo.rivers){
+        const paths=[new Path2D(),new Path2D()];
+        for(const {relation,edge:[a,b,c,d]} of frontlines(world)){
+          const path=paths[relation==='Rival'?0:1];path.moveTo(a,b);path.lineTo(c,d);
+        }
+        this.fronts={political:world.factions,rivers:geo.rivers,paths};
+      }
+      ctx.save();
+      this.fronts.paths.forEach((path,i)=>{
+        const color=i?'#ffbb45':'#ff414c';
+        ctx.setLineDash([]);ctx.strokeStyle=color+'48';ctx.lineWidth=8*invZ;ctx.stroke(path);
+        ctx.strokeStyle=color;ctx.setLineDash([4*invZ,2*invZ]);ctx.lineWidth=5*invZ;ctx.stroke(path);
+        ctx.strokeStyle='#291019';ctx.lineWidth=1.6*invZ;ctx.stroke(path);
+      });ctx.restore();
+    }
     // 8. Transit networks
     if (layers.transit) {
       ctx.save();
@@ -1684,67 +1778,75 @@ export class MapRenderer {
       ctx.lineCap = 'round';
       const selectedRoutes = new Set<number>();
       if (selectedSettlementId !== null) {
-        const sel = settlements.list[selectedSettlementId];
+        const sel = cityById(settlements, selectedSettlementId)!;
         if (sel) for (const rid of sel.connectedRouteIds) selectedRoutes.add(rid);
       }
 
-      for (const route of networks.routes) {
-        const isSel = selectedRoutes.has(route.id);
-        if (route.type === 'suborbital') {
-          const a = route.cellPath[0];
-          const b = route.cellPath[route.cellPath.length - 1];
-          const ax = mesh.centroids[a * 2];
-          const ay = mesh.centroids[a * 2 + 1];
-          const bx = mesh.centroids[b * 2];
-          const by = mesh.centroids[b * 2 + 1];
-          if (Math.max(ax, bx) < view.x0 || Math.min(ax, bx) > view.x1) continue;
-          if (Math.max(ay, by) < view.y0 || Math.min(ay, by) > view.y1) continue;
-          const dist = Math.hypot(bx - ax, by - ay);
-          const mx = (ax + bx) * 0.5;
-          const my = (ay + by) * 0.5 - clamp(dist * 0.17, 22, 140);
-          ctx.strokeStyle = isSel ? 'rgba(250, 211, 128, 0.92)' : 'rgba(238, 198, 120, 0.28)';
-          ctx.lineWidth = Math.max((isSel ? 1.8 : 0.95) * invZ, 0.22);
-          ctx.setLineDash([5 * invZ, 4 * invZ]);
+      const active = networks.transitTechs.filter(t => t.enabled);
+      const laneCounts = new Map<string, number>();
+      for (const tech of active) {
+        const mode = tech.physicsMode;
+        const portal = mode === 'instant_link';
+        const orbital = mode === 'orbital_arc';
+        const lane = laneCounts.get(mode) ?? 0;
+        laneCounts.set(mode, lane + 1);
+        const gates = new Set<number>();
+        for (const route of networks.routes) {
+          if (route.techId !== tech.id) continue;
+          const isSel = selectedRoutes.has(route.id);
+          const pts = cache.routePaths.get(route.id);
+          if (!pts) continue;
+          if (portal) {
+            for (const c of route.cellPath) gates.add(c);
+            if (layers.portalTethers === false) continue;
+          }
           ctx.beginPath();
-          ctx.moveTo(ax, ay);
-          ctx.quadraticCurveTo(mx, my, bx, by);
+          ctx.moveTo(pts[0], pts[1]);
+          if (orbital || portal) {
+            const [ax, ay, bx, by] = pts;
+            const distance = Math.hypot(bx - ax, by - ay) || 1;
+            const lift = Math.min(0.18, 140 / distance) * (1 + lane * 0.55) * (portal ? -1 : 1);
+            const bend = ax <= bx ? lift : -lift;
+            ctx.quadraticCurveTo((ax + bx) / 2 + (by - ay) * bend, (ay + by) / 2 - (bx - ax) * bend, bx, by);
+          } else {
+            if (!bboxOverlaps(polylineBBox(pts), view, 8 * invZ)) continue;
+            // Fan out coincident technologies while keeping terminals anchored.
+            const arc = tech.lineStyle === 'arc';
+            const offset = (lane * 2.6 + (arc ? 2 : 0)) * invZ;
+            for (let p = 2; p < pts.length; p += 2) {
+              const next = Math.min(pts.length - 2, p + 2);
+              const dx = pts[next] - pts[p - 2], dy = pts[next + 1] - pts[p - 1];
+              const shift = offset * Math.sin(Math.PI * p / (pts.length - 2)) / (Math.hypot(dx, dy) || 1);
+              ctx.lineTo(pts[p] + shift * dy, pts[p + 1] - shift * dx);
+            }
+          }
+          ctx.globalAlpha = isSel ? 1 : selectedRoutes.size ? 0.23 : portal ? 0.38 :
+            mode === 'surface_path' ? 0.85 : zoom < 0.6 ? 0.46 : 0.68;
+          ctx.lineWidth = (isSel ? 2.3 : mode === 'surface_path' ? 1.35 : 1.15) * invZ;
+          if (mode === 'surface_path' || isSel) {
+            ctx.strokeStyle = 'rgba(6,12,21,0.62)';
+            ctx.lineWidth += 1.4 * invZ;
+            ctx.stroke();
+            ctx.lineWidth -= 1.4 * invZ;
+          }
+          ctx.strokeStyle = tech.color;
+          ctx.setLineDash(tech.lineStyle === 'dotted' ? [0.6 * invZ, 3.5 * invZ] :
+            tech.lineStyle === 'dashed' ? [5 * invZ, 4 * invZ] : []);
           ctx.stroke();
           ctx.setLineDash([]);
-          continue;
         }
-
-        const pts = cache.routePaths.get(route.id);
-        if (!pts || pts.length < 4) continue;
-        const bb = polylineBBox(pts);
-        if (!bboxOverlaps(bb, view, 4)) continue;
-
-        if (route.type === 'maglev') {
-          ctx.globalAlpha = 0.9;
-          ctx.strokeStyle = 'rgba(7, 11, 17, 0.62)';
-          ctx.lineWidth = Math.max((isSel ? 3.4 : 2.2) * invZ, 0.4);
-          ctx.beginPath();
-          ctx.moveTo(pts[0], pts[1]);
-          for (let p = 2; p < pts.length; p += 2) ctx.lineTo(pts[p], pts[p + 1]);
-          ctx.stroke();
-          ctx.strokeStyle = isSel ? '#f2c166' : meta.preset === 'ecumenopolis' ? 'rgba(196, 226, 238, 0.82)' : 'rgba(236, 228, 208, 0.72)';
-          ctx.lineWidth = Math.max((isSel ? 2.0 : 1.15) * invZ, 0.28);
-          ctx.beginPath();
-          ctx.moveTo(pts[0], pts[1]);
-          for (let p = 2; p < pts.length; p += 2) ctx.lineTo(pts[p], pts[p + 1]);
-          ctx.stroke();
-        } else {
-          ctx.strokeStyle = isSel
-            ? 'rgba(124, 218, 238, 0.94)'
-            : route.type === 'subsea'
-            ? 'rgba(88, 190, 202, 0.48)'
-            : 'rgba(140, 198, 226, 0.42)';
-          ctx.lineWidth = Math.max((isSel ? 2.0 : 1.15) * invZ, 0.28);
-          ctx.setLineDash(route.type === 'subsea' ? [2 * invZ, 3 * invZ] : [5 * invZ, 4 * invZ]);
-          ctx.beginPath();
-          ctx.moveTo(pts[0], pts[1]);
-          for (let p = 2; p < pts.length; p += 2) ctx.lineTo(pts[p], pts[p + 1]);
-          ctx.stroke();
-          ctx.setLineDash([]);
+        if (portal) {
+          ctx.save();
+          ctx.globalAlpha = 1;
+          ctx.strokeStyle = ctx.shadowColor = tech.color;
+          ctx.shadowBlur = 6;
+          ctx.lineWidth = 1.8 * invZ;
+          for (const cell of gates) {
+            ctx.beginPath();
+            ctx.arc(mesh.centroids[2 * cell], mesh.centroids[2 * cell + 1], (10 + lane * 3) * invZ, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+          ctx.restore();
         }
       }
       ctx.restore();
@@ -1824,6 +1926,8 @@ export class MapRenderer {
       }
       ctx.restore();
     }
+    if(layers.orbital)drawOrbit(ctx,world,invZ);
+    if(layers.transit && networks.boundaryExits.length)drawExits(ctx,world,invZ,selectedSettlementId);
   }
 
   private drawSettlementGlyph(
@@ -1836,7 +1940,7 @@ export class MapRenderer {
     offshore: boolean
   ): void {
     const meta = SETTLEMENT_TIER_META[s.tier];
-    const scale = selected ? 1.25 : 1.0;
+    const scale = selected ? 1.25 : s.isRegionalDetail ? 0.72 : 1.0;
     const base =
       (s.tier === 'Orbital Elevator'
         ? 6.2
@@ -2025,7 +2129,7 @@ export class MapRenderer {
 
     // Selected settlement
     if (selectedSettlementId !== null && layers.settlements) {
-      const s = world.settlements.list[selectedSettlementId];
+      const s = cityById(world.settlements, selectedSettlementId)!;
       if (s) {
         const [sx, sy] = toScreen(world.mesh.centroids[s.cellId * 2], world.mesh.centroids[s.cellId * 2 + 1]);
         tryDraw(
@@ -2138,12 +2242,13 @@ export class MapRenderer {
       const N = world.mesh.cellCount;
       const major = world.mesh.landmasses
         .filter((l) => {
+          if (l.isManual) return true;
           if (!l.isMajor) return false;
           if (l.kind === 'continent' || l.kind === 'ocean') return true;
           if (l.kind === 'sea') return l.cellCount > N * 0.028 && z > 1.0;
           return false;
         })
-        .sort((a, b) => b.cellCount - a.cellCount)
+        .sort((a, b) => Number(b.isManual) - Number(a.isManual) || b.cellCount - a.cellCount)
         .slice(0, 14);
       for (const lm of major) {
         const [sx, sy] = toScreen(lm.centroidX, lm.centroidY);
@@ -2170,8 +2275,9 @@ export class MapRenderer {
 
   async exportHighResPNG(world: WorldState, layers: LayerVisibility): Promise<Blob> {
     const cache = this.ensureGeo(world);
-    const mapW = 3200;
-    const mapH = 1600;
+    const longest=Math.max(world.mesh.width,world.mesh.height);
+    const mapW=Math.round(3200*world.mesh.width/longest);
+    const mapH=Math.round(3200*world.mesh.height/longest);
     const footerH = 100;
     const canvas = document.createElement('canvas');
     canvas.width = mapW;
@@ -2185,6 +2291,7 @@ export class MapRenderer {
     // Relief + urban glow
     ctx.save();
     ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    if (layers.baseMode === 'factions') ctx.drawImage(cache.territory,0,0,world.mesh.width,world.mesh.height);
     if (layers.hillshade) {
       ctx.globalCompositeOperation = 'multiply';
       ctx.globalAlpha = layers.baseMode === 'sprawl' ? 0.55 : 0.95;

@@ -1,6 +1,6 @@
-import React from 'react';
-import { ArrowDown, BookOpen, X } from 'lucide-react';
-import { SCHEMA_VERSION } from '../engine/types';
+import React from "react";
+import { ArrowDown, BookOpen, X } from "lucide-react";
+import { SCHEMA_VERSION } from "../engine/types";
 
 interface SchemaModalProps {
   open: boolean;
@@ -9,40 +9,40 @@ interface SchemaModalProps {
 
 const PIPELINE_STEPS = [
   {
-    step: '01',
-    name: 'mesh',
-    title: 'Voronoi / Delaunay Graph',
-    desc: '10k–18k jittered cells via Delaunator + guard ring, Sutherland-Hodgman clipped polygons, shared vertex pool, neighbor adjacency, edge lengths (km), and O(1) spatial lookup grid.',
+    step: "01",
+    name: "mesh",
+    title: "Voronoi / Delaunay Graph",
+    desc: "10k–18k jittered cells via Delaunator + guard ring, Sutherland-Hodgman clipped polygons, shared vertex pool, neighbor adjacency, edge lengths (km), and O(1) spatial lookup grid.",
   },
   {
-    step: '02',
-    name: 'geophysics',
-    title: 'Tectonics, Craters & Hydrology',
-    desc: 'Cylindrical 3D simplex fBm + drifting tectonic plates + procedural impact craters (or imported grayscale heightmap). Flood-fill oceans, inland lakes, slope, downhill drainage, river flux, and named landmasses.',
+    step: "02",
+    name: "geophysics",
+    title: "Tectonics, Craters & Hydrology",
+    desc: "Cylindrical 3D simplex fBm + drifting tectonic plates + procedural impact craters (or imported grayscale heightmap). Flood-fill oceans, inland lakes, slope, Priority-Flood drainage, branching rivers, and named landmasses.",
   },
   {
-    step: '03',
-    name: 'environment',
-    title: 'Climate, Atmosphere & Hazards',
-    desc: 'Latitude or tidal-lock substellar insolation, elevation lapse rate, Hadley moisture bands, localized exoplanet terraforming zones, wet-bulb heat exclusion, radiation belts, toxic & tectonic hazards, and 41-biome catalog.',
+    step: "03",
+    name: "environment",
+    title: "Climate, Atmosphere & Hazards",
+    desc: "Latitude or tidal-lock substellar insolation, elevation lapse rate, Hadley moisture bands, localized exoplanet terraforming zones, wet-bulb heat exclusion, radiation belts, toxic & tectonic hazards, and 41-biome catalog.",
   },
   {
-    step: '04',
-    name: 'resources',
-    title: 'Strategic Yields & Launch Score',
-    desc: 'Continuous fields for Water/Ice, Rare Earths, Geothermal, Solar Yield, Helium-3, and equatorial Orbital Launch Efficiency, plus curated spatially-separated deposit nodes.',
+    step: "04",
+    name: "resources",
+    title: "Strategic Yields & Launch Score",
+    desc: "Continuous fields for Water/Ice, Rare Earths, Geothermal, Solar Yield, Helium-3, and equatorial Orbital Launch Efficiency, plus curated spatially-separated deposit nodes.",
   },
   {
-    step: '05',
-    name: 'settlements & factions',
-    title: 'Data-Driven Placement & Dijkstra Borders',
-    desc: '8 settlement tiers scored strictly from geography & resources. Polities expand via weighted Dijkstra flood-fill (terrain, slope, hazard, ocean & archetype costs). Adjacent urban hubs merge into Megaregion Sprawl corridors.',
+    step: "05",
+    name: "settlements & factions",
+    title: "Data-Driven Placement & Dijkstra Borders",
+    desc: "8 settlement tiers scored strictly from geography & resources. Polities expand via weighted Dijkstra flood-fill (terrain, slope, hazard, ocean & archetype costs). Adjacent urban hubs merge into Megaregion Sprawl corridors.",
   },
   {
-    step: '06',
-    name: 'networks',
-    title: 'A* Transit & Mega-Seawalls',
-    desc: 'MST + strategic loops routed via A* for Maglev (land) and Maritime/Sub-sea (ocean), plus Sub-orbital geodesic arcs. Real-time sea-level rise (+0–70m) erects Mega-Seawall segments around vulnerable high-value coastal polders.',
+    step: "06",
+    name: "networks",
+    title: "A* Transit & Mega-Seawalls",
+    desc: "Transit Tech Matrix: route built-in or custom technologies over land, liquid, air, orbital arcs or instant links. Real-time sea-level rise (+0–70m) erects Mega-Seawall segments around vulnerable high-value coastal polders.",
   },
 ];
 
@@ -78,13 +78,16 @@ export const SchemaModal: React.FC<SchemaModalProps> = ({ open, onClose }) => {
 
         <div className="flex-1 overflow-y-auto tactical-scroll p-5 space-y-4 text-xs text-slate-300 leading-relaxed">
           <p>
-            <strong className="text-white">MERIDIAN</strong> is a deterministic, local-first
-            planetary engine. Every simulation module reads from and writes to a single canonical{' '}
-            <code className="font-mono text-[#7cd1e0]">WorldState</code> object backed by typed
-            arrays (<code className="font-mono">Float32Array</code>,{' '}
-            <code className="font-mono">Uint8Array</code>,{' '}
-            <code className="font-mono">Int32Array</code>). The Canvas 2D renderer and all exporters
-            are pure projections of that state. Full documentation lives in{' '}
+            <strong className="text-white">MERIDIAN</strong> is a deterministic,
+            local-first planetary engine. Every simulation module reads from and
+            writes to a single canonical{" "}
+            <code className="font-mono text-[#7cd1e0]">WorldState</code> object
+            backed by typed arrays (
+            <code className="font-mono">Float32Array</code>,{" "}
+            <code className="font-mono">Uint8Array</code>,{" "}
+            <code className="font-mono">Int32Array</code>). The Canvas 2D
+            renderer and all exporters are pure projections of that state. Full
+            documentation lives in{" "}
             <code className="font-mono text-slate-200">DATA_SCHEMA.md</code>.
           </p>
 
@@ -97,12 +100,16 @@ export const SchemaModal: React.FC<SchemaModalProps> = ({ open, onClose }) => {
                   </div>
                   <div>
                     <div className="flex items-baseline gap-2">
-                      <span className="font-semibold text-slate-100">{s.title}</span>
+                      <span className="font-semibold text-slate-100">
+                        {s.title}
+                      </span>
                       <code className="font-mono text-[10px] text-slate-400">
                         WorldState.{s.name}
                       </code>
                     </div>
-                    <p className="text-[11px] text-slate-400 mt-0.5">{s.desc}</p>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      {s.desc}
+                    </p>
                   </div>
                 </div>
                 {idx < PIPELINE_STEPS.length - 1 && (
@@ -114,17 +121,41 @@ export const SchemaModal: React.FC<SchemaModalProps> = ({ open, onClose }) => {
             ))}
           </div>
 
-          <div className="rounded-md bg-slate-950/70 border border-slate-800 p-3.5 space-y-1.5">
-            <div className="font-semibold text-slate-100 text-xs">
-              Downstream City Generator Contract (<code>city_context.json</code>)
+          <div className="rounded-md bg-slate-900/60 border border-slate-800 px-3.5 py-2.5 space-y-1.5">
+            <div className="font-semibold text-slate-100">
+              Planet &amp; Region Scope
             </div>
             <p className="text-[11px] text-slate-400">
-              Click any settlement on the map to inspect and export a self-contained JSON payload
-              containing settlement identity, tier, faction, tags, elevation &amp; sea-level delta
-              (including seawall-protected below-sea-level status), biome/atmosphere/hazard scores,
-              exact <strong className="text-slate-200">0°–360° compass bearings</strong> (nearest
-              coastline, uphill gradient, incoming/outgoing rivers, and every connected transit
-              line), plus an 8-sector cardinal neighbor land-use summary.
+              <code className="font-mono">meta.scope</code>,{" "}
+              <code className="font-mono">meta.regionBounds</code> and{" "}
+              <code className="font-mono">mesh.regional</code> let one crop of a
+              continent be saved, edited and reloaded on its own. Inherited
+              cities keep their parent ids; local towns start above{" "}
+              <code className="font-mono">parentSettlementCount</code>. Surface
+              exits end on the crop frame, jump links leave from their city, and
+              links with no passable corridor stay in the JSON as{" "}
+              <code className="font-mono">disrupted</code> rather than being
+              silently deleted.
+            </p>
+          </div>
+
+          <div className="rounded-md bg-slate-950/70 border border-slate-800 p-3.5 space-y-1.5">
+            <div className="font-semibold text-slate-100 text-xs">
+              Downstream City Generator Contract (<code>city_context.json</code>
+              )
+            </div>
+            <p className="text-[11px] text-slate-400">
+              Click any settlement on the map to inspect and export a
+              self-contained JSON payload containing settlement identity, tier,
+              faction, tags, elevation &amp; sea-level delta (including
+              seawall-protected below-sea-level status), biome/atmosphere/hazard
+              scores, exact{" "}
+              <strong className="text-slate-200">
+                0°–360° compass bearings
+              </strong>{" "}
+              (nearest coastline, uphill gradient, incoming/outgoing rivers, and
+              directional transit lines; portal bearings are null), plus an
+              8-sector cardinal neighbor land-use summary.
             </p>
           </div>
         </div>

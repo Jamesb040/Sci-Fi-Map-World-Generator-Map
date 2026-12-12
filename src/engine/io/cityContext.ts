@@ -1,6 +1,7 @@
-import { BIOME_CATALOG } from '../catalogs';
-import { angleDiffDeg, bearingDeg, worldUnitsToKm } from '../math/geometry';
-import { findSharedEdge } from '../sim/mesh';
+import { cityById } from "../types";
+import { BIOME_CATALOG } from "../catalogs";
+import { angleDiffDeg, bearingDeg, worldUnitsToKm } from "../math/geometry";
+import { findSharedEdge } from "../sim/mesh";
 import {
   ATMOSPHERE_LABELS,
   AtmosphereStatusCode,
@@ -12,7 +13,7 @@ import {
   HazardTypeCode,
   NeighborCellSummary,
   WorldState,
-} from '../types';
+} from "../types";
 
 const CARDINAL_ANGLES: Record<CardinalDir, number> = {
   N: 0,
@@ -30,22 +31,40 @@ function round2(v: number): number {
 }
 
 function inferLandUse(world: WorldState, cellId: number): string {
-  const { geophysics: geo, settlements, environment: env, resources: res } = world;
-  if (geo.isWater[cellId] === 1) return geo.isFlooded[cellId] ? 'inundated_coast' : 'open_water';
-  if (geo.isWater[cellId] === 2) return 'inland_basin';
-  if (settlements.cellSettlement[cellId] !== -1) return 'settlement_core';
-  if (settlements.cellUrbanDensity[cellId] >= 0.6) return 'dense_urban_sprawl';
-  if (settlements.cellUrbanDensity[cellId] >= 0.3) return 'suburban_corridor';
-  if (geo.isSeawallProtected[cellId]) return 'protected_polder';
-  if (env.hazardIntensity[cellId] >= 0.5) return 'hazard_exclusion';
-  if (res.rareEarths[cellId] >= 0.7 || res.helium3[cellId] >= 0.65) return 'extractive_reserve';
-  if (res.solarYield[cellId] >= 0.78) return 'solar_field_potential';
-  if (env.habitability[cellId] >= 0.62) return 'arable_habitable';
-  return 'wilderness_frontier';
+  const {
+    geophysics: geo,
+    settlements,
+    environment: env,
+    resources: res,
+  } = world;
+  if (geo.isWater[cellId] === 1)
+    return geo.isFlooded[cellId] ? "inundated_coast" : "open_water";
+  if (geo.isWater[cellId] === 2) return "inland_basin";
+  if (settlements.cellSettlement[cellId] !== -1) return "settlement_core";
+  if (settlements.cellUrbanDensity[cellId] >= 0.6) return "dense_urban_sprawl";
+  if (settlements.cellUrbanDensity[cellId] >= 0.3) return "suburban_corridor";
+  if (geo.isSeawallProtected[cellId]) return "protected_polder";
+  if (env.hazardIntensity[cellId] >= 0.5) return "hazard_exclusion";
+  if (res.rareEarths[cellId] >= 0.7 || res.helium3[cellId] >= 0.65)
+    return "extractive_reserve";
+  if (res.solarYield[cellId] >= 0.78) return "solar_field_potential";
+  if (env.habitability[cellId] >= 0.62) return "arable_habitable";
+  return "wilderness_frontier";
 }
 
-function summarizeNeighbor(world: WorldState, originCell: number, nbCell: number): NeighborCellSummary {
-  const { mesh, geophysics: geo, environment: env, settlements, factions, meta } = world;
+function summarizeNeighbor(
+  world: WorldState,
+  originCell: number,
+  nbCell: number,
+): NeighborCellSummary {
+  const {
+    mesh,
+    geophysics: geo,
+    environment: env,
+    settlements,
+    factions,
+    meta,
+  } = world;
   const ox = mesh.centroids[originCell * 2];
   const oy = mesh.centroids[originCell * 2 + 1];
   const nx = mesh.centroids[nbCell * 2];
@@ -56,16 +75,26 @@ function summarizeNeighbor(world: WorldState, originCell: number, nbCell: number
   return {
     cellId: nbCell,
     bearingDeg: Math.round(bearingDeg(ox, oy, nx, ny) * 10) / 10,
-    distanceKm: Math.round(worldUnitsToKm(nx - ox, ny - oy, mesh.width, mesh.lat[originCell], meta.planetRadiusKm) * 10) / 10,
+    distanceKm:
+      Math.round(
+        worldUnitsToKm(
+          nx - ox,
+          ny - oy,
+          mesh.projectionWidth,
+          mesh.lat[originCell],
+          meta.planetRadiusKm,
+        ) * 10,
+      ) / 10,
     elevationM: Math.round(geo.elevation[nbCell]),
     baseElevationM: Math.round(geo.baseElevation[nbCell]),
     isWater: w !== 0,
-    waterKind: w === 1 ? 'ocean' : w === 2 ? 'lake' : 'land',
+    waterKind: w === 1 ? "ocean" : w === 2 ? "lake" : "land",
     isSeawallProtected: Boolean(geo.isSeawallProtected[nbCell]),
     biomeId: bId,
-    biomeName: BIOME_CATALOG[bId]?.name ?? 'Unknown',
+    biomeName: BIOME_CATALOG[bId]?.name ?? "Unknown",
     landUse: inferLandUse(world, nbCell),
-    hazardType: HAZARD_LABELS[env.hazardType[nbCell] as HazardTypeCode] ?? 'None',
+    hazardType:
+      HAZARD_LABELS[env.hazardType[nbCell] as HazardTypeCode] ?? "None",
     hazardIntensity: round2(env.hazardIntensity[nbCell]),
     urbanDensity: round2(settlements.cellUrbanDensity[nbCell]),
     riverFlux: Math.round(geo.riverFlux[nbCell] * 10) / 10,
@@ -81,7 +110,10 @@ function summarizeNeighbor(world: WorldState, originCell: number, nbCell: number
  *  - report `distanceToShoreEdgeKm` = 0 for any coastal settlement;
  *  - keep the neighbour centroid distance separately for diagnostics.
  */
-function findNearestCoastline(world: WorldState, originCell: number): CoastalBearing | null {
+function findNearestCoastline(
+  world: WorldState,
+  originCell: number,
+): CoastalBearing | null {
   const { mesh, geophysics: geo, meta } = world;
   const originIsLiquid = geo.isWater[originCell] !== 0;
   const ox = mesh.centroids[originCell * 2];
@@ -126,10 +158,12 @@ function findNearestCoastline(world: WorldState, originCell: number): CoastalBea
     midY = (edge[1] + edge[3]) * 0.5;
   } else {
     midX = (mesh.centroids[shoreCell * 2] + mesh.centroids[hit * 2]) * 0.5;
-    midY = (mesh.centroids[shoreCell * 2 + 1] + mesh.centroids[hit * 2 + 1]) * 0.5;
+    midY =
+      (mesh.centroids[shoreCell * 2 + 1] + mesh.centroids[hit * 2 + 1]) * 0.5;
   }
 
-  const coastlineBearingDeg = Math.round(bearingDeg(ox, oy, midX, midY) * 10) / 10;
+  const coastlineBearingDeg =
+    Math.round(bearingDeg(ox, oy, midX, midY) * 10) / 10;
 
   // Path distance from origin centroid to the shoreline centroid, plus half-edge offset to the shore edge
   let pathKm = 0;
@@ -141,33 +175,49 @@ function findNearestCoastline(world: WorldState, originCell: number): CoastalBea
     if (prev === -1) break;
     const dx = mesh.centroids[cursor * 2] - mesh.centroids[prev * 2];
     const dy = mesh.centroids[cursor * 2 + 1] - mesh.centroids[prev * 2 + 1];
-    pathKm += worldUnitsToKm(dx, dy, mesh.width, mesh.lat[cursor], meta.planetRadiusKm);
+    pathKm += worldUnitsToKm(
+      dx,
+      dy,
+      mesh.projectionWidth,
+      mesh.lat[cursor],
+      meta.planetRadiusKm,
+    );
     cursor = prev;
   }
   const centroidToEdge = worldUnitsToKm(
     midX - mesh.centroids[shoreCell * 2],
     midY - mesh.centroids[shoreCell * 2 + 1],
-    mesh.width,
+    mesh.projectionWidth,
     mesh.lat[shoreCell],
-    meta.planetRadiusKm
+    meta.planetRadiusKm,
   );
   const originToEdge =
     shoreCell === originCell
-      ? worldUnitsToKm(midX - ox, midY - oy, mesh.width, mesh.lat[originCell], meta.planetRadiusKm)
+      ? worldUnitsToKm(
+          midX - ox,
+          midY - oy,
+          mesh.projectionWidth,
+          mesh.lat[originCell],
+          meta.planetRadiusKm,
+        )
       : pathKm + centroidToEdge;
 
-  const isCoastal = !originIsLiquid && (mesh.isCoastal[originCell] === 1 || shoreCell === originCell);
-  const shoreDistanceKm = isCoastal ? 0 : Math.max(0, Math.round(originToEdge * 10) / 10);
+  const isCoastal =
+    !originIsLiquid &&
+    (mesh.isCoastal[originCell] === 1 || shoreCell === originCell);
+  const shoreDistanceKm = isCoastal
+    ? 0
+    : Math.max(0, Math.round(originToEdge * 10) / 10);
 
   const neighborCentroidDistanceKm =
     Math.round(
       worldUnitsToKm(
         mesh.centroids[hit * 2] - ox,
         mesh.centroids[hit * 2 + 1] - oy,
-        mesh.width,
+        mesh.projectionWidth,
         mesh.lat[originCell],
-        meta.planetRadiusKm
-      ) * 10
+        meta.planetRadiusKm,
+      ) * 10,
     ) / 10;
 
   return {
@@ -177,7 +227,7 @@ function findNearestCoastline(world: WorldState, originCell: number): CoastalBea
     neighborCentroidDistanceKm,
     distanceKm: shoreDistanceKm,
     targetCellId: hit,
-    kind: originIsLiquid ? 'land' : geo.isWater[hit] === 1 ? 'ocean' : 'lake',
+    kind: originIsLiquid ? "land" : geo.isWater[hit] === 1 ? "ocean" : "lake",
     shoreEdgeMidpoint: {
       x: Math.round(midX * 10) / 10,
       y: Math.round(midY * 10) / 10,
@@ -185,19 +235,32 @@ function findNearestCoastline(world: WorldState, originCell: number): CoastalBea
   };
 }
 
-export function buildCityContextExport(world: WorldState, settlementId: number): CityContextExport | null {
+export function buildCityContextExport(
+  world: WorldState,
+  settlementId: number,
+): CityContextExport | null {
   const s = world.settlements.list.find((item) => item.id === settlementId);
   if (!s) return null;
 
-  const { mesh, geophysics: geo, environment: env, resources: res, factions, settlements, networks, meta } = world;
+  const {
+    mesh,
+    geophysics: geo,
+    environment: env,
+    resources: res,
+    factions,
+    settlements,
+    networks,
+    meta,
+  } = world;
   const c = s.cellId;
   const ox = mesh.centroids[c * 2];
   const oy = mesh.centroids[c * 2 + 1];
 
-  const faction = s.factionId >= 0 ? factions.list[s.factionId] ?? null : null;
+  const faction =
+    s.factionId >= 0 ? (factions.list[s.factionId] ?? null) : null;
   const lm = mesh.landmasses[mesh.landmassId[c]] ?? {
-    name: 'Uncharted',
-    kind: geo.isWater[c] === 1 ? 'ocean' : 'island',
+    name: "Uncharted",
+    kind: geo.isWater[c] === 1 ? "ocean" : "island",
   };
   const biome = BIOME_CATALOG[env.biomeId[c]];
 
@@ -212,11 +275,16 @@ export function buildCityContextExport(world: WorldState, settlementId: number):
   }
 
   // Megaregion metadata
-  const mr = s.megaregionId !== null ? settlements.megaregions[s.megaregionId] ?? null : null;
+  const mr =
+    s.megaregionId !== null
+      ? (settlements.megaregions[s.megaregionId] ?? null)
+      : null;
 
   // Immediate neighbor summaries
   const nbrIds = mesh.neighbors[c];
-  const immediateNeighbors = nbrIds.map((nb) => summarizeNeighbor(world, c, nb));
+  const immediateNeighbors = nbrIds.map((nb) =>
+    summarizeNeighbor(world, c, nb),
+  );
 
   // Cardinal 8-sector assignment (pick closest-angle immediate neighbor; if > 40° gap, scan ring-2)
   const ring2 = new Set<number>(nbrIds);
@@ -225,9 +293,14 @@ export function buildCityContextExport(world: WorldState, settlementId: number):
       if (nb2 !== c) ring2.add(nb2);
     }
   }
-  const ring2Summaries = Array.from(ring2).map((nb) => summarizeNeighbor(world, c, nb));
+  const ring2Summaries = Array.from(ring2).map((nb) =>
+    summarizeNeighbor(world, c, nb),
+  );
 
-  const cardinalNeighbors = {} as Record<CardinalDir, NeighborCellSummary | null>;
+  const cardinalNeighbors = {} as Record<
+    CardinalDir,
+    NeighborCellSummary | null
+  >;
   (Object.keys(CARDINAL_ANGLES) as CardinalDir[]).forEach((dir) => {
     const targetAng = CARDINAL_ANGLES[dir];
     let best: NeighborCellSummary | null = null;
@@ -246,7 +319,8 @@ export function buildCityContextExport(world: WorldState, settlementId: number):
   });
 
   // Highest uphill terrain gradient
-  let highestGrad: CityContextExport['bearings']['highestTerrainGradient'] = null;
+  let highestGrad: CityContextExport["bearings"]["highestTerrainGradient"] =
+    null;
   let bestDelta = -Infinity;
   for (const nb of nbrIds) {
     const delta = geo.elevation[nb] - geo.elevation[c];
@@ -264,70 +338,119 @@ export function buildCityContextExport(world: WorldState, settlementId: number):
   }
 
   // Incoming & outgoing rivers
-  const riversIncoming: CityContextExport['bearings']['riversIncoming'] = [];
-  const riverMinFlux = Math.max(10, mesh.cellCount * 0.0012);
+  const riversIncoming: CityContextExport["bearings"]["riversIncoming"] = [];
+  const channels = new Set(geo.rivers.flatMap((r) => r.cellPath.slice(0, -1)));
   for (const nb of nbrIds) {
-    if (geo.downhill[nb] === c && geo.riverFlux[nb] >= riverMinFlux) {
+    if (geo.downhill[nb] === c && channels.has(nb)) {
       riversIncoming.push({
-        bearingDeg: Math.round(bearingDeg(ox, oy, mesh.centroids[nb * 2], mesh.centroids[nb * 2 + 1]) * 10) / 10,
+        bearingDeg:
+          Math.round(
+            bearingDeg(
+              ox,
+              oy,
+              mesh.centroids[nb * 2],
+              mesh.centroids[nb * 2 + 1],
+            ) * 10,
+          ) / 10,
         flux: Math.round(geo.riverFlux[nb] * 10) / 10,
         fromCellId: nb,
       });
     }
   }
-  let riverOutgoing: CityContextExport['bearings']['riverOutgoing'] = null;
+  let riverOutgoing: CityContextExport["bearings"]["riverOutgoing"] = null;
   const dn = geo.downhill[c];
-  if (dn !== -1 && geo.riverFlux[c] >= riverMinFlux) {
+  if (dn !== -1 && channels.has(c)) {
     riverOutgoing = {
-      bearingDeg: Math.round(bearingDeg(ox, oy, mesh.centroids[dn * 2], mesh.centroids[dn * 2 + 1]) * 10) / 10,
+      bearingDeg:
+        Math.round(
+          bearingDeg(
+            ox,
+            oy,
+            mesh.centroids[dn * 2],
+            mesh.centroids[dn * 2 + 1],
+          ) * 10,
+        ) / 10,
       flux: Math.round(geo.riverFlux[c] * 10) / 10,
       toCellId: dn,
     };
   }
 
   // Connected transit bearings (use first 1-3 steps of path for accurate local approach azimuth)
-  const transitConnections: CityContextExport['bearings']['transitConnections'] = [];
+  const transitConnections: CityContextExport["bearings"]["transitConnections"] =
+    [];
   for (const rid of s.connectedRouteIds) {
     const route = networks.routes[rid];
-    if (!route) continue;
+    if (
+      !route ||
+      route.disrupted ||
+      (route.fromSettlementId !== s.id && route.toSettlementId !== s.id)
+    )
+      continue;
+    const tech = networks.transitTechs.find((t) => t.id === route.techId);
+    if (!tech) continue;
     const isFrom = route.fromSettlementId === s.id;
     const otherId = isFrom ? route.toSettlementId : route.fromSettlementId;
-    const other = settlements.list[otherId];
+    const other = cityById(settlements, otherId)!;
     if (!other) continue;
 
     let refCell = other.cellId;
     if (route.cellPath.length >= 2) {
       const lookAhead = Math.min(3, route.cellPath.length - 1);
-      refCell = isFrom ? route.cellPath[lookAhead] : route.cellPath[route.cellPath.length - 1 - lookAhead];
+      refCell = isFrom
+        ? route.cellPath[lookAhead]
+        : route.cellPath[route.cellPath.length - 1 - lookAhead];
     }
     const rx = mesh.centroids[refCell * 2];
     const ry = mesh.centroids[refCell * 2 + 1];
 
     transitConnections.push({
+      isManual: route.isManual,
       routeId: route.id,
       routeName: route.name,
-      type: route.type,
-      bearingDeg: Math.round(bearingDeg(ox, oy, rx, ry) * 10) / 10,
+      techId: tech.id,
+      techName: tech.name,
+      physicsMode: tech.physicsMode,
+      color: tech.color,
+      bearingDeg:
+        tech.physicsMode === "instant_link"
+          ? null
+          : Math.round(bearingDeg(ox, oy, rx, ry) * 10) / 10,
       distanceKm: route.distanceKm,
       destinationSettlementId: other.id,
       destinationName: other.name,
       destinationTier: other.tier,
     });
   }
-  transitConnections.sort((a, b) => a.bearingDeg - b.bearingDeg);
+  transitConnections.sort(
+    (a, b) => (a.bearingDeg ?? 360) - (b.bearingDeg ?? 360),
+  );
 
   // Nearby strategic deposits (within ~1800 km)
-  const nearbyDeposits: CityContextExport['resources']['nearbyDeposits'] = [];
+  const nearbyDeposits: CityContextExport["resources"]["nearbyDeposits"] = [];
   for (const dep of res.deposits) {
     const dx = mesh.centroids[dep.cellId * 2] - ox;
     const dy = mesh.centroids[dep.cellId * 2 + 1] - oy;
     if (Math.hypot(dx, dy) > 160) continue;
-    const dKm = worldUnitsToKm(dx, dy, mesh.width, mesh.lat[c], meta.planetRadiusKm);
+    const dKm = worldUnitsToKm(
+      dx,
+      dy,
+      mesh.projectionWidth,
+      mesh.lat[c],
+      meta.planetRadiusKm,
+    );
     nearbyDeposits.push({
       type: dep.type,
       richness: dep.richness,
       label: dep.label,
-      bearingDeg: Math.round(bearingDeg(ox, oy, mesh.centroids[dep.cellId * 2], mesh.centroids[dep.cellId * 2 + 1]) * 10) / 10,
+      bearingDeg:
+        Math.round(
+          bearingDeg(
+            ox,
+            oy,
+            mesh.centroids[dep.cellId * 2],
+            mesh.centroids[dep.cellId * 2 + 1],
+          ) * 10,
+        ) / 10,
       distanceKm: Math.round(dKm),
     });
   }
@@ -338,6 +461,13 @@ export function buildCityContextExport(world: WorldState, settlementId: number):
 
   return {
     schemaVersion: CITY_CONTEXT_SCHEMA_VERSION,
+    scope: meta.scope,
+    parentWorldSeed: meta.regionBounds?.parentWorldSeed ?? null,
+    boundaryExits: networks.boundaryExits.filter(
+      (e) =>
+        e.fromSettlementId === s.id &&
+        networks.transitTechs.some((t) => t.enabled && t.id === e.techId),
+    ),
     exportedAt: new Date().toISOString(),
     world: {
       name: meta.name,
@@ -351,6 +481,11 @@ export function buildCityContextExport(world: WorldState, settlementId: number):
       tidalLock: meta.tidalLock,
     },
     settlement: {
+      isRegionalDetail: s.isRegionalDetail,
+      lore: s.lore,
+      isManual: s.isManual,
+      customTags: [...s.customTags],
+      isFlooded: s.isFlooded,
       id: s.id,
       name: s.name,
       tier: s.tier,
@@ -367,12 +502,17 @@ export function buildCityContextExport(world: WorldState, settlementId: number):
             name: mr.name,
             totalPopulation: mr.totalPopulation,
             corridorLengthKm: mr.corridorLengthKm,
-            memberSettlements: mr.settlementIds.map((id) => settlements.list[id]?.name ?? `#${id}`),
+            memberSettlements: mr.settlementIds.map(
+              (id) => cityById(settlements, id)!?.name ?? `#${id}`,
+            ),
           }
         : null,
     },
     faction: faction
       ? {
+          lore: faction.lore,
+          doctrine: faction.doctrine,
+          isManual: faction.isManual,
           id: faction.id,
           name: faction.name,
           shortCode: faction.shortCode,
@@ -390,6 +530,7 @@ export function buildCityContextExport(world: WorldState, settlementId: number):
       worldX: round2(ox),
       worldY: round2(oy),
       cellAreaKm2: Math.round(mesh.cellAreaKm2[c]),
+      landmassLore: lm.lore ?? "",
       landmassName: lm.name,
       landmassKind: lm.kind,
     },
@@ -410,13 +551,15 @@ export function buildCityContextExport(world: WorldState, settlementId: number):
     },
     environment: {
       biomeId: env.biomeId[c],
-      biomeName: biome?.name ?? 'Unknown',
-      biomeCategory: biome?.category ?? 'terran',
+      biomeName: biome?.name ?? "Unknown",
+      biomeCategory: biome?.category ?? "terran",
       temperatureC: Math.round(env.temperatureC[c] * 10) / 10,
       moisture: round2(env.moisture[c]),
       breathability: round2(env.breathability[c]),
-      atmosphereStatus: ATMOSPHERE_LABELS[env.atmosphereStatus[c] as AtmosphereStatusCode] ?? 'Unknown',
-      hazardType: HAZARD_LABELS[env.hazardType[c] as HazardTypeCode] ?? 'None',
+      atmosphereStatus:
+        ATMOSPHERE_LABELS[env.atmosphereStatus[c] as AtmosphereStatusCode] ??
+        "Unknown",
+      hazardType: HAZARD_LABELS[env.hazardType[c] as HazardTypeCode] ?? "None",
       hazardIntensity: round2(env.hazardIntensity[c]),
       habitability: round2(env.habitability[c]),
     },

@@ -1,4 +1,5 @@
-import { PRESET_CATALOG } from './catalogs';
+import { refreshExits } from "./region/transit";
+import { createTransitRegistry, PRESET_CATALOG } from './catalogs';
 import { SeededRNG } from './math/rng';
 import { generateWorldName } from './naming';
 import { computeEnvironment, generateTerraformSeeds } from './sim/environment';
@@ -7,10 +8,11 @@ import {
   buildSettlementTags,
   computeProtectedCellMask,
   generateSettlementsAndFactions,
+  computeUrban,
 } from './sim/factionsAndSettlements';
 import { computeHydrology, generateBaseGeophysics } from './sim/geophysics';
 import { buildVoronoiMesh } from './sim/mesh';
-import { generateTransitNetworks } from './sim/networks';
+import { generateTransitNetworks, indexRoutes, refreshPaths } from './sim/networks';
 import {
   GenerationParams,
   HeightmapInput,
@@ -51,6 +53,10 @@ export function computeWorldStats(world: WorldState): WorldStats {
   let seawallKm = 0;
   for (const sw of world.networks.seawalls) seawallKm += sw.lengthKm;
 
+  // Regional constraints may be the only surviving record of a crop's true
+  // planetary footprint, so replay them for both scopes.
+  const regional=world.mesh.regional;
+  const area=regional?.areaKm2??(regional?.cellCount?world.mesh.cellAreaKm2.reduce((n,v)=>n+v,0):0);
   return {
     landCells: land,
     oceanCells: ocean,
@@ -67,6 +73,7 @@ export function computeWorldStats(world: WorldState): WorldStats {
     riverCount: world.geophysics.rivers.length,
     avgTempC: Math.round((tempSum / Math.max(1, N)) * 10) / 10,
     habitableLandFraction: habLand / Math.max(1, land),
+    ...(regional?.cellCount?{regionAreaKm2:Math.round(area)}:{}),
   };
 }
 
@@ -143,23 +150,25 @@ export function generateWorld(params: GenerationParams, heightmap?: HeightmapInp
       env
     );
     seawalls = buildSeawallSegments(mesh, geo, ownerSettlement, presetMeta.planetRadiusKm);
+    Object.assign(settlements, computeUrban(mesh, geo, params, presetMeta.planetRadiusKm, settlements.list));
     syncSettlementFloodFlags(settlements, mesh, geo, env, resources, seawalls);
   }
 
-  // 8. Transit Networks (A* Maglev, Maritime/Sub-sea, Sub-orbital arcs)
+  const transitTechs = createTransitRegistry(params.preset);
   const routes = generateTransitNetworks(
     mesh,
     geo,
     env,
     settlements,
     params,
-    presetMeta.planetRadiusKm
+    presetMeta.planetRadiusKm,
+    transitTechs
   );
 
   const world: WorldState = {
     schemaVersion: SCHEMA_VERSION,
     meta: {
-      name: worldName,
+      scope:'planet', regionBounds:null, name: worldName,
       seed: params.seed,
       preset: params.preset,
       planetRadiusKm: presetMeta.planetRadiusKm,
@@ -183,6 +192,9 @@ export function generateWorld(params: GenerationParams, heightmap?: HeightmapInp
     factions,
     settlements,
     networks: {
+      boundaryExits: [],
+      transitTechs,
+      parkedRoutes: {},
       routes,
       seawalls,
     },
@@ -196,7 +208,7 @@ export function generateWorld(params: GenerationParams, heightmap?: HeightmapInp
   return world;
 }
 
-function syncSettlementFloodFlags(
+export function syncSettlementFloodFlags(
   settlements: WorldState['settlements'],
   mesh: WorldState['mesh'],
   geo: WorldState['geophysics'],
@@ -235,7 +247,7 @@ function syncSettlementFloodFlags(
   for (const s of settlements.list) {
     s.seawallProtected =
       geo.isSeawallProtected[s.cellId] === 1 || (walledSettlements.has(s.id) && geo.elevation[s.cellId] < 3);
-    s.isFlooded = s.tier !== 'Seastead' && geo.isWater[s.cellId] === 1 && !s.seawallProtected;
+    s.isFlooded = s.tier !== 'Seastead' && geo.isWater[s.cellId] !== 0 && !s.seawallProtected;
     s.tags = buildSettlementTags(s, mesh, geo, env, res);
   }
 }
@@ -261,11 +273,27 @@ function enforceInundationState(world: WorldState): void {
     }
   }
 
+  rebuildTerritories(world);
+}
+
+export function rebuildPopulation({ factions, settlements }: WorldState) {
+  for (const f of factions.list) f.population = 0;
+  for (const s of settlements.list) {
+    if (s.factionId >= 0 && factions.list[s.factionId]) {
+      factions.list[s.factionId].population += s.population;
+    }
+  }
+  for (const f of factions.list) {
+    f.gdpIndex = Math.round((f.population / 1e6) * f.techLevel * (f.stability / 80) * 10) / 10;
+  }
+}
+
+export function rebuildTerritories(world: WorldState) {
+  const { factions, mesh } = world;
   // Rebuild faction territory aggregates
   for (const f of factions.list) {
     f.territoryCells = [];
     f.areaKm2 = 0;
-    f.population = 0;
   }
   const sumX = new Float64Array(factions.list.length);
   const sumY = new Float64Array(factions.list.length);
@@ -279,26 +307,19 @@ function enforceInundationState(world: WorldState): void {
     sumX[fid] += mesh.centroids[i * 2];
     sumY[fid] += mesh.centroids[i * 2 + 1];
   }
-  for (const s of settlements.list) {
-    if (s.factionId >= 0 && factions.list[s.factionId]) {
-      factions.list[s.factionId].population += s.population;
-    }
-  }
+  rebuildPopulation(world);
   for (let f = 0; f < factions.list.length; f++) {
     const rec = factions.list[f];
     const count = rec.territoryCells.length;
-    if (count > 0) {
-      rec.centroidX = sumX[f] / count;
-      rec.centroidY = sumY[f] / count;
-    }
+    rec.centroidX = count ? sumX[f] / count : 0;
+    rec.centroidY = count ? sumY[f] / count : 0;
     rec.areaKm2 = Math.round(rec.areaKm2);
-    rec.gdpIndex = Math.round(((rec.population / 1_000_000) * rec.techLevel * (rec.stability / 80)) * 10) / 10;
   }
 }
 
 /**
  * Fast, deterministic incremental sea-level rise recomputation (+0m to +70m).
- * Reuses existing Voronoi mesh, baseElevation, factions, settlements, and transit routes
+ * Reuses existing Voronoi mesh, baseElevation, factions, settlements, and the transit registry
  * while dynamically flooding lowlands, placing Mega-Seawalls, and shifting climate/wet-bulb zones.
  */
 export function applySeaLevelUpdate(world: WorldState, newSeaLevelOffsetM: number): WorldState {
@@ -344,6 +365,9 @@ export function applySeaLevelUpdate(world: WorldState, newSeaLevelOffsetM: numbe
   );
   world.networks.seawalls = seawalls;
 
+  // Political claims survive inundation. Rebuild only dependent footprints.
+  Object.assign(world.settlements, computeUrban(world.mesh, world.geophysics, world.meta.params,
+    world.meta.planetRadiusKm, world.settlements.list));
   syncSettlementFloodFlags(
     world.settlements,
     world.mesh,
@@ -352,12 +376,36 @@ export function applySeaLevelUpdate(world: WorldState, newSeaLevelOffsetM: numbe
     world.resources,
     seawalls
   );
-  enforceInundationState(world);
-
   world.meta.seaLevelOffsetM = offset;
   world.meta.params = { ...world.meta.params, seaLevelOffsetM: offset };
+  // Water and extreme-hazard masks can invalidate previously passable corridors.
+  refreshPaths(world);
+  refreshExits(world);
   world.meta.stats = computeWorldStats(world);
 
   // Return shallow wrapper so React detects the updated state reference cleanly
   return { ...world, meta: { ...world.meta }, networks: { ...world.networks } };
+}
+
+/** Rebuild only route geometry, counts and settlement references. */
+export function updateTransit(world: WorldState, transitTechs: WorldState['networks']['transitTechs']): WorldState {
+  const settlements = { ...world.settlements, list: world.settlements.list.map(s => ({ ...s })) };
+  // Park disabled networks, including intentional empty sets. Never regenerate
+  // existing technologies just because an unrelated checkbox changed.
+  const parkedRoutes = { ...world.networks.parkedRoutes };
+  const active = new Set(transitTechs.filter(t => t.enabled).map(t => t.id));
+  const routes = world.networks.routes.filter(r => active.has(r.techId));
+  for (const tech of world.networks.transitTechs) {
+    if (tech.enabled && !active.has(tech.id)) parkedRoutes[tech.id] = world.networks.routes.filter(r => r.techId === tech.id);
+  }
+  for (const t of transitTechs) {
+    if (!t.enabled || world.networks.transitTechs.some(old => old.id === t.id && old.enabled)) continue;
+    routes.push(...(parkedRoutes[t.id] ?? generateTransitNetworks(world.mesh, world.geophysics, world.environment,
+      settlements, world.meta.params, world.meta.planetRadiusKm, [t])));
+    delete parkedRoutes[t.id];
+  }
+  const next = { ...world, settlements, networks: { ...world.networks, transitTechs, parkedRoutes },
+    meta: { ...world.meta, stats: { ...world.meta.stats } } };
+  indexRoutes(next, routes);
+  return next;
 }
